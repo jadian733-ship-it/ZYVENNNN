@@ -2,7 +2,6 @@
   "appId": "com.zyven.aistudio",
   "appName": "ZYVEN AI Studio",
   "webDir": "dist",
-  "bundledWebRuntime": false,
   "backgroundColor": "#1F1E1C",
   "android": {
     "backgroundColor": "#1F1E1C",

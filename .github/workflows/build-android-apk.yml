@@ -51,16 +51,18 @@ jobs:
           npm test
 
       - name: Generate app icon
-        run: node build/generate-icon.mjs
+        run: node scripts/generate-icon.mjs
 
       - name: Build standalone Android frontend bundle
         env:
           VITE_STANDALONE_ANDROID: 'true'
-        run: npx vite build --base=./
+        run: |
+          npx vite build --base=./
+          test -f dist/index.html
 
       - name: Install Capacitor & scaffold Android project
         run: |
-          npm install --no-save @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7
+          npm install --no-save --no-audit --no-fund --legacy-peer-deps @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7
           if [ ! -d android ]; then
             npx cap add android
           fi
@@ -82,11 +84,12 @@ jobs:
             cp build/icon.png "android/app/src/main/res/$d/ic_launcher_foreground.png"
           done
 
-          # Match app window background to ZYVEN warm charcoal (#1F1E1C)
-          COLORS="android/app/src/main/res/values/colors.xml"
-          if [ -f "$COLORS" ]; then
-            sed -i 's/#[0-9A-Fa-f]\{6\}/#1F1E1C/g' "$COLORS" || true
-          fi
+          # Match app window & adaptive icon background to ZYVEN warm charcoal (#1F1E1C)
+          for xml in android/app/src/main/res/values/colors.xml android/app/src/main/res/values/ic_launcher_background.xml; do
+            if [ -f "$xml" ]; then
+              sed -i 's/#[0-9A-Fa-f]\{6\}/#1F1E1C/g' "$xml" || true
+            fi
+          done
 
       - name: Build installable Android APK
         working-directory: android
