@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { CheckCircle2, Download, Image as ImageIcon, Layout, Sparkles } from 'lucide-react';
 import type { ProjectRecord } from '../../shared/types.ts';
 import { api, type UiPaletteItem } from '../lib/api.ts';
+import { downloadFile } from '../lib/download.ts';
 
 interface Props {
   activeProject: ProjectRecord | null;
@@ -184,10 +185,14 @@ export function ImageUiStudioView({ activeProject, onRefreshOverview }: Props) {
             <div className="px-4 py-2.5 border-b border-[#F2EEE6]/[0.06] flex items-center justify-between">
               <span className="text-xs text-[#ABA396]">Live Godot 4.8 + Web Preview</span>
               {uiResult && activeProject && (
-                <a href={dl(uiResult.tscnPath)} className="text-xs text-[#E59275] hover:underline flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => void downloadFile(dl(uiResult.tscnPath), uiResult.tscnPath.split('/').pop() || 'ui.tscn').catch(() => {})}
+                  className="text-xs text-[#E59275] hover:underline flex items-center gap-1"
+                >
                   <Download className="w-3.5 h-3.5" />
                   <span>Download .tscn</span>
-                </a>
+                </button>
               )}
             </div>
             {uiResult ? (
@@ -240,13 +245,14 @@ export function ImageUiStudioView({ activeProject, onRefreshOverview }: Props) {
               <div className="p-4 flex items-center justify-between gap-2">
                 <div className="text-xs text-[#ABA396] font-mono truncate">{imgResult.filePath}</div>
                 {activeProject && (
-                  <a
-                    href={dl(imgResult.filePath)}
+                  <button
+                    type="button"
+                    onClick={() => void downloadFile(dl(imgResult.filePath), imgResult.filePath.split('/').pop() || 'art.svg').catch(() => {})}
                     className="min-h-[34px] px-3.5 rounded-xl bg-[#D97757] hover:bg-[#C46345] text-[#1F1E1C] text-xs font-semibold flex items-center gap-1.5"
                   >
                     <Download className="w-3.5 h-3.5" />
                     <span>Download SVG</span>
-                  </a>
+                  </button>
                 )}
               </div>
             </div>

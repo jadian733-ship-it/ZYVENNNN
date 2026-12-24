@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import type { ProjectRecord } from '../../shared/types.ts';
 import { api, type AssetToolItem, type Model3dBlueprint, type ModelPartSpec } from '../lib/api.ts';
+import { downloadFile } from '../lib/download.ts';
 
 interface Props {
   activeProject: ProjectRecord | null;
@@ -182,11 +183,13 @@ export function Model3dStudioView({ activeProject, onRefreshOverview }: Props) {
     void api
       .get3dPresets()
       .then((res) => {
-        setPresets(res.presets);
-        setBlueprints(res.blueprints);
-        if (res.blueprints.length > 0) {
-          setSelectedPresetId(res.blueprints[0].id);
-          setActiveBlueprint(res.blueprints[0]);
+        const safePresets = Array.isArray(res?.presets) ? res.presets : [];
+        const safeBlueprints = Array.isArray(res?.blueprints) ? res.blueprints : [];
+        setPresets(safePresets);
+        setBlueprints(safeBlueprints);
+        if (safeBlueprints.length > 0) {
+          setSelectedPresetId(safeBlueprints[0].id);
+          setActiveBlueprint(safeBlueprints[0]);
         }
       })
       .catch((err) => setError(err instanceof Error ? err.message : 'Failed to load 3D presets.'));
@@ -194,8 +197,8 @@ export function Model3dStudioView({ activeProject, onRefreshOverview }: Props) {
     void api
       .getAssetTools()
       .then((res) => {
-        setTools(res.items);
-        setCategories(res.categories);
+        setTools(Array.isArray(res?.items) ? res.items : []);
+        setCategories(Array.isArray(res?.categories) ? res.categories : []);
       })
       .catch((err) => setError(err instanceof Error ? err.message : 'Failed to load asset tools.'));
   }, []);
@@ -283,11 +286,18 @@ export function Model3dStudioView({ activeProject, onRefreshOverview }: Props) {
     const width = Math.max(300, container.clientWidth);
     const height = Math.max(300, container.clientHeight);
 
-    const renderer = new THREE.WebGLRenderer({
-      antialias: true,
-      alpha: false,
-      powerPreference: 'high-performance',
-    });
+    let renderer: THREE.WebGLRenderer;
+    try {
+      renderer = new THREE.WebGLRenderer({
+        antialias: true,
+        alpha: false,
+        powerPreference: 'high-performance',
+      });
+    } catch {
+      container.innerHTML =
+        '<div style="height:100%;display:flex;align-items:center;justify-content:center;padding:24px;text-align:center;color:#ABA396;font-size:13px;">3D WebGL preview is unavailable on this device, but you can still export .OBJ &amp; .TSCN models below.</div>';
+      return;
+    }
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     renderer.setSize(width, height);
     renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -609,10 +619,17 @@ export function Model3dStudioView({ activeProject, onRefreshOverview }: Props) {
   };
 
   const liveStats = computeBlueprintStats(activeBlueprint);
-  const fileUrl = (relPath: string) =>
-    activeProject
-      ? `/api/projects/${encodeURIComponent(activeProject.id)}/3d/file?path=${encodeURIComponent(relPath)}`
-      : '#';
+  const handleDownloadAsset = async (relPath: string) => {
+    if (!activeProject) return;
+    setError(null);
+    try {
+      const url = `/api/projects/${encodeURIComponent(activeProject.id)}/3d/file?path=${encodeURIComponent(relPath)}`;
+      const saved = await downloadFile(url, relPath.split('/').pop() || 'asset.bin');
+      setNotice(`Saved ${saved}`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Download failed.');
+    }
+  };
 
   return (
     <div className="space-y-5">
@@ -781,28 +798,31 @@ export function Model3dStudioView({ activeProject, onRefreshOverview }: Props) {
 
                   {lastExport && activeProject && (
                     <>
-                      <a
-                        href={fileUrl(lastExport.glbPath)}
+                      <button
+                        type="button"
+                        onClick={() => void handleDownloadAsset(lastExport.glbPath)}
                         className="min-h-[32px] px-3 rounded-lg bg-[#D97757] hover:bg-[#C46345] text-[#1F1E1C] text-xs font-semibold flex items-center gap-1.5"
                       >
                         <Download className="w-3.5 h-3.5" />
                         <span>.GLB</span>
-                      </a>
-                      <a
-                        href={fileUrl(lastExport.objPath)}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleDownloadAsset(lastExport.objPath)}
                         className="min-h-[32px] px-3 rounded-lg bg-[#272522] hover:bg-[#2E2C28] text-[#F2EEE6] text-xs font-medium flex items-center gap-1.5"
                       >
                         <Download className="w-3.5 h-3.5" />
                         <span>.OBJ</span>
-                      </a>
+                      </button>
                       {lastExport.tscnPath && (
-                        <a
-                          href={fileUrl(lastExport.tscnPath)}
+                        <button
+                          type="button"
+                          onClick={() => void handleDownloadAsset(lastExport.tscnPath!)}
                           className="min-h-[32px] px-3 rounded-lg bg-[#272522] hover:bg-[#2E2C28] text-[#F2EEE6] text-xs font-medium flex items-center gap-1.5"
                         >
                           <Download className="w-3.5 h-3.5" />
                           <span>.TSCN</span>
-                        </a>
+                        </button>
                       )}
                     </>
                   )}
@@ -952,13 +972,14 @@ export function Model3dStudioView({ activeProject, onRefreshOverview }: Props) {
                         </button>
                       )}
                       {donePath && activeProject && (
-                        <a
-                          href={fileUrl(donePath)}
+                        <button
+                          type="button"
+                          onClick={() => void handleDownloadAsset(donePath)}
                           className="min-h-[30px] px-2.5 rounded-lg bg-emerald-500/10 text-emerald-300 text-[11px] font-medium flex items-center gap-1"
                         >
                           <Download className="w-3 h-3" />
                           <span>Saved</span>
-                        </a>
+                        </button>
                       )}
                     </div>
 

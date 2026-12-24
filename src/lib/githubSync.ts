@@ -30,35 +30,59 @@ export interface GitHubUpdateStatus {
   error: string | null;
 }
 
+export const DEFAULT_GITHUB_REPO = 'jadian733-ship-it/ZYVENNNN';
+
 const CONFIG_KEY = 'zyven_github_sync_config_v1';
 const SYNCED_SHA_KEY = 'zyven_github_synced_sha_v1';
 const LAST_STATUS_KEY = 'zyven_github_last_status_v1';
+
+export function normalizeGitHubRepo(input: string): string {
+  // Strip zero-width spaces, BOM, NBSP, smart quotes, surrounding whitespace & URL prefixes
+  const cleaned = input
+    .replace(/[\u200B-\u200D\uFEFF\u00A0]/g, '')
+    .trim()
+    .replace(/^["'`]+|["'`]+$/g, '')
+    .replace(/^https?:\/\/(www\.)?github\.com\//i, '')
+    .replace(/^github\.com\//i, '')
+    .replace(/\.git$/i, '')
+    .replace(/\/(tree|blob|actions|releases|commits)\/.*$/i, '')
+    .replace(/^\/+|\/+$/g, '')
+    .replace(/\s*\/\s*/g, '/')
+    .replace(/\s+/g, '');
+  const parts = cleaned.split('/').filter(Boolean);
+  if (parts.length >= 2) return `${parts[0]}/${parts[1]}`;
+  return cleaned;
+}
 
 export function loadGitHubConfig(): GitHubSyncConfig {
   try {
     const raw = localStorage.getItem(CONFIG_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<GitHubSyncConfig>;
+      const repo = normalizeGitHubRepo(String(parsed.repo ?? '')) || DEFAULT_GITHUB_REPO;
       return {
-        repo: String(parsed.repo ?? '').trim(),
-        branch: String(parsed.branch ?? 'main').trim() || 'main',
-        token: String(parsed.token ?? '').trim(),
+        repo,
+        branch: String(parsed.branch ?? '').replace(/[\u200B-\u200D\uFEFF\u00A0]/g, '').trim(),
+        token: String(parsed.token ?? '').replace(/[\u200B-\u200D\uFEFF\u00A0]/g, '').trim(),
         autoCheck: Boolean(parsed.autoCheck ?? true),
       };
     }
   } catch {
     // Ignore malformed storage
   }
-  return { repo: '', branch: 'main', token: '', autoCheck: true };
+  return { repo: DEFAULT_GITHUB_REPO, branch: '', token: '', autoCheck: true };
 }
 
 export function saveGitHubConfig(cfg: GitHubSyncConfig): void {
-  localStorage.setItem(CONFIG_KEY, JSON.stringify({
-    repo: cfg.repo.trim().replace(/^https?:\/\/github\.com\//i, '').replace(/\.git$/i, '').replace(/^\/+|\/+$/g, ''),
-    branch: cfg.branch.trim() || 'main',
-    token: cfg.token.trim(),
-    autoCheck: Boolean(cfg.autoCheck),
-  }));
+  localStorage.setItem(
+    CONFIG_KEY,
+    JSON.stringify({
+      repo: normalizeGitHubRepo(cfg.repo),
+      branch: cfg.branch.replace(/[\u200B-\u200D\uFEFF\u00A0]/g, '').trim(),
+      token: cfg.token.replace(/[\u200B-\u200D\uFEFF\u00A0]/g, '').trim(),
+      autoCheck: Boolean(cfg.autoCheck),
+    })
+  );
 }
 
 export function getSyncedSha(): string | null {
@@ -90,26 +114,19 @@ function saveLastGitHubStatus(status: GitHubUpdateStatus): void {
   }
 }
 
-function normalizeRepo(input: string): string {
-  return input
-    .trim()
-    .replace(/^https?:\/\/github\.com\//i, '')
-    .replace(/\.git$/i, '')
-    .replace(/^\/+|\/+$/g, '');
-}
-
 export async function checkGitHubForUpdates(cfgOverride?: GitHubSyncConfig): Promise<GitHubUpdateStatus> {
   const cfg = cfgOverride ?? loadGitHubConfig();
-  const repo = normalizeRepo(cfg.repo);
-  const branch = cfg.branch.trim() || 'main';
+  const repo = normalizeGitHubRepo(cfg.repo);
+  let branch = cfg.branch.replace(/[\u200B-\u200D\uFEFF\u00A0]/g, '').trim();
+  const token = cfg.token.replace(/[\u200B-\u200D\uFEFF\u00A0]/g, '').trim();
   const syncedSha = getSyncedSha();
   const actionsUrl = repo ? `https://github.com/${repo}/actions` : 'https://github.com';
 
-  if (!/^[^/\s]+\/[^/\s]+$/.test(repo)) {
+  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) {
     return {
       checkedAt: new Date().toISOString(),
       repo,
-      branch,
+      branch: branch || 'main',
       latestSha: null,
       syncedSha,
       latestMessage: null,
@@ -122,26 +139,61 @@ export async function checkGitHubForUpdates(cfgOverride?: GitHubSyncConfig): Pro
       actionsUrl,
       latestRunStatus: null,
       latestRunConclusion: null,
-      error: 'Enter your repo in "owner/repo" format (e.g. yourname/zyven-studio).',
+      error: `Couldn't parse "${cfg.repo || '(empty)'}". Try owner/repo like ${DEFAULT_GITHUB_REPO}.`,
     };
   }
 
   const headers: Record<string, string> = {
     Accept: 'application/vnd.github+json',
   };
-  if (cfg.token.trim()) {
-    headers.Authorization = `Bearer ${cfg.token.trim()}`;
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
   }
 
   try {
-    const commitRes = await fetch(
+    // Auto-detect default branch from repo metadata so main/master/custom branches all work seamlessly
+    let detectedDefaultBranch = 'main';
+    try {
+      const repoRes = await fetch(`https://api.github.com/repos/${repo}`, { headers });
+      if (repoRes.status === 404) {
+        throw new Error(
+          `GitHub couldn't find "${repo}". Check the spelling or paste a GitHub token if the repo is private.`
+        );
+      }
+      if (repoRes.status === 403) {
+        throw new Error('GitHub API rate limit reached — add a GitHub token to continue.');
+      }
+      if (repoRes.ok) {
+        const repoMeta = (await repoRes.json()) as { default_branch?: string };
+        if (repoMeta.default_branch) detectedDefaultBranch = repoMeta.default_branch;
+      }
+    } catch (metaErr) {
+      if (metaErr instanceof Error && /GitHub couldn't find|rate limit/i.test(metaErr.message)) {
+        throw metaErr;
+      }
+      // Continue with fallback branch if metadata request failed transiently
+    }
+
+    if (!branch) {
+      branch = detectedDefaultBranch;
+    }
+
+    let commitRes = await fetch(
       `https://api.github.com/repos/${repo}/commits/${encodeURIComponent(branch)}`,
       { headers }
     );
+    // If the user's saved branch doesn't exist, retry automatically with the detected default branch
+    if (commitRes.status === 404 && branch !== detectedDefaultBranch) {
+      branch = detectedDefaultBranch;
+      commitRes = await fetch(
+        `https://api.github.com/repos/${repo}/commits/${encodeURIComponent(branch)}`,
+        { headers }
+      );
+    }
     if (!commitRes.ok) {
       throw new Error(
         commitRes.status === 404
-          ? `Repo "${repo}" or branch "${branch}" not found (add a token if it's private).`
+          ? `Branch "${branch}" not found on "${repo}". Leave branch blank to auto-detect.`
           : commitRes.status === 403
           ? 'GitHub API rate limit reached — add a GitHub token to continue.'
           : `GitHub API returned HTTP ${commitRes.status}.`

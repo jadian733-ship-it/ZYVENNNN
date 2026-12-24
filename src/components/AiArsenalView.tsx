@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { CheckCircle2, Download, PackagePlus, Play, Search, ShieldCheck, Sparkles } from 'lucide-react';
 import type { ProjectRecord } from '../../shared/types.ts';
 import { api } from '../lib/api.ts';
+import { downloadFile } from '../lib/download.ts';
 
 interface Props {
   activeProject: ProjectRecord | null;
@@ -256,13 +257,19 @@ export function AiArsenalView({ activeProject, onProjectCreated, onRefreshOvervi
                       Validate Active
                     </button>
                   )}
-                  <a
-                    href={`/api/projects/${encodeURIComponent(activeProject.id)}/export-zip`}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void downloadFile(
+                        `/api/projects/${encodeURIComponent(activeProject.id)}/export-zip`,
+                        `${activeProject.slug || activeProject.id}.zip`
+                      ).catch((err) => setError(err instanceof Error ? err.message : 'Export failed.'));
+                    }}
                     className="min-h-[36px] px-3 text-xs font-medium bg-[#131823] hover:bg-[#1A2130] border border-white/[0.08] text-amber-400 rounded-xl flex items-center gap-1.5 whitespace-nowrap"
                   >
                     <Download className="w-3.5 h-3.5" />
                     Export Active ZIP
-                  </a>
+                  </button>
                 </div>
               )}
             </div>
@@ -362,13 +369,19 @@ export function AiArsenalView({ activeProject, onProjectCreated, onRefreshOvervi
                 </div>
                 {godotReport.notice && <p className="text-xs text-[#94A3B8]">{godotReport.notice}</p>}
               </div>
-              <a
-                href={`/api/projects/${encodeURIComponent(godotReport.projectId)}/export-zip`}
+              <button
+                type="button"
+                onClick={() => {
+                  void downloadFile(
+                    `/api/projects/${encodeURIComponent(godotReport.projectId)}/export-zip`,
+                    `${godotReport.name.toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'godot-game'}.zip`
+                  ).catch((err) => setError(err instanceof Error ? err.message : 'Download failed.'));
+                }}
                 className="min-h-[40px] px-4 text-xs font-semibold bg-amber-500 hover:bg-amber-400 text-[#090C11] rounded-xl flex items-center gap-1.5 shrink-0 self-start sm:self-auto"
               >
                 <Download className="w-3.5 h-3.5" />
                 Download Godot .zip
-              </a>
+              </button>
             </div>
           )}
         </div>

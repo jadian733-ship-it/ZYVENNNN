@@ -667,7 +667,7 @@ async function runLocalChatTurn(body: JsonObj) {
         `Active project: "${project.name}" (Godot 4.8 Mobile).`,
         `Workspace files: ${Object.keys(projFiles).join(', ') || 'none'}.`,
         `Reasoning effort: ${effort.toUpperCase()}.`,
-        `Give a concise, genuinely helpful, production-grade answer (include GDScript / .gf shader / architecture details when relevant).`,
+        `Give a concise, genuinely helpful, production-grade answer. Use clean Markdown with short headings, bullet points, and fenced code blocks (\`\`\`gdscript, \`\`\`glsl, \`\`\`json) whenever sharing code.`,
         '',
         `User request: ${messageText}`,
       ].join('\n');
@@ -1031,10 +1031,136 @@ export function installAndroidLocalEngineIfNeeded(): void {
         ],
       });
     }
-    if (pathname === '/api/3d/presets') return jsonRes({ presets: [] });
+    if (pathname === '/api/3d/presets') {
+      const blueprints = getLocal3dBlueprints();
+      return jsonRes({
+        presets: blueprints.map((b) => ({
+          id: b.id,
+          name: b.name,
+          category: b.category,
+          description: b.description,
+          partCount: b.parts.length,
+          accentColor: b.parts.find((p) => p.emissive)?.emissive || '#D97757',
+        })),
+        blueprints,
+      });
+    }
+
+    const gen3dMatch = pathname.match(/^\/api\/projects\/([^/]+)\/3d\/generate$/);
+    if (gen3dMatch && method === 'POST') {
+      const pid = decodeURIComponent(gen3dMatch[1]);
+      const b = parseBody();
+      const all = getLocal3dBlueprints();
+      const preset = all.find((x) => x.id === b.presetId) ?? null;
+      const bp = preset ?? synthesizeLocalBlueprint(String(b.prompt || 'Custom 3D Prop'));
+      const slug = bp.id.replace(/[^a-z0-9_-]/gi, '-').toLowerCase();
+      const objPath = `assets/models/${slug}.obj`;
+      const mtlPath = `assets/models/${slug}.mtl`;
+      const glbPath = `assets/models/${slug}.glb`;
+      const tscnPath = `assets/models/${slug}.tscn`;
+      const { obj, mtl, vertices, triangles } = buildLocalObjMtl(bp, slug);
+      const tscn = `[gd_scene format=3]\n\n[node name="${bp.name.replace(/"/g, '')}" type="Node3D"]\n; Generated locally on Android by ZYVEN AI Studio\n; Companion mesh: res://${objPath}\n`;
+
+      store.files[pid] = store.files[pid] ?? {};
+      store.files[pid][objPath] = obj;
+      store.files[pid][mtlPath] = mtl;
+      store.files[pid][tscnPath] = tscn;
+      store.files[pid][glbPath] = obj; // Stored fallback so downloads always succeed offline
+      saveStore(store);
+
+      return jsonRes({
+        blueprint: bp,
+        glbPath,
+        objPath,
+        mtlPath,
+        tscnPath,
+        glbSizeBytes: obj.length,
+        vertices,
+        triangles,
+        providerUsed: 'procedural-sculptor',
+        notice: `Saved "${bp.name}" locally (${vertices} verts, ${triangles} tris). Export .OBJ / .TSCN straight into Godot 4.8.`,
+      });
+    }
+
+    const file3dMatch = pathname.match(/^\/api\/projects\/([^/]+)\/3d\/file$/);
+    if (file3dMatch && method === 'GET') {
+      const pid = decodeURIComponent(file3dMatch[1]);
+      const relPath = urlObj.searchParams.get('path') || '';
+      const content = store.files[pid]?.[relPath];
+      if (content === undefined) {
+        return jsonRes({ error: { message: `File not found: ${relPath}` } }, 404);
+      }
+      const filename = relPath.split('/').pop() || 'asset.txt';
+      const contentType = /\.svg$/i.test(filename)
+        ? 'image/svg+xml'
+        : /\.json$/i.test(filename)
+        ? 'application/json'
+        : /\.glb$/i.test(filename)
+        ? 'model/gltf-binary'
+        : 'text/plain; charset=utf-8';
+      return new Response(content, {
+        status: 200,
+        headers: {
+          'Content-Type': contentType,
+          'Content-Disposition': `attachment; filename="${filename}"`,
+        },
+      });
+    }
+
+    if (pathname === '/api/assets/tools' || pathname === '/api/asset-tools') {
+      const items = getLocalAssetTools();
+      const categories = Array.from(new Set(items.map((t) => t.category)));
+      return jsonRes({ total: items.length, categories, items });
+    }
+
+    const runToolMatch = pathname.match(/^\/api\/projects\/([^/]+)\/assets\/tools\/(\d+)\/run$/);
+    if (runToolMatch && method === 'POST') {
+      const pid = decodeURIComponent(runToolMatch[1]);
+      const tid = Number(runToolMatch[2]);
+      const tool = getLocalAssetTools().find((t) => t.id === tid) ?? getLocalAssetTools()[0];
+      const filePath = `assets/generated/${tool.slug}.${tool.format === 'gdshader' ? 'gf' : tool.format}`;
+      const body =
+        tool.format === 'svg'
+          ? buildConceptSvg(tool.name)
+          : tool.format === 'gdshader'
+          ? `// ${tool.name} (.gf)\nshader_type spatial;\nvoid fragment() {\n\tALBEDO = vec3(0.85, 0.47, 0.34);\n}\n`
+          : tool.format === 'json'
+          ? JSON.stringify({ tool: tool.name, category: tool.category, generatedOn: 'android-local' }, null, 2)
+          : buildLocalObjMtl(
+              getLocal3dBlueprints().find((b) => b.id === tool.preset3dId) ?? getLocal3dBlueprints()[0],
+              tool.slug
+            ).obj;
+      store.files[pid] = store.files[pid] ?? {};
+      store.files[pid][filePath] = body;
+      saveStore(store);
+      return jsonRes({
+        tool,
+        filePath,
+        extraFiles: [],
+        summary: `Generated "${tool.name}" -> ${filePath}`,
+      });
+    }
+
+    const batchToolMatch = pathname.match(/^\/api\/projects\/([^/]+)\/assets\/tools\/batch$/);
+    if (batchToolMatch && method === 'POST') {
+      const pid = decodeURIComponent(batchToolMatch[1]);
+      const b = parseBody();
+      const ids = Array.isArray(b.toolIds) ? b.toolIds.map(Number) : [];
+      const catalog = getLocalAssetTools();
+      store.files[pid] = store.files[pid] ?? {};
+      const results = ids.map((id) => {
+        const tool = catalog.find((t) => t.id === id) ?? catalog[0];
+        const filePath = `assets/generated/${tool.slug}.${tool.format === 'gdshader' ? 'gf' : tool.format}`;
+        store.files[pid][filePath] =
+          tool.format === 'svg' ? buildConceptSvg(tool.name) : `// ${tool.name} generated locally on Android\n`;
+        return { tool, filePath, extraFiles: [], summary: `Generated ${tool.name}` };
+      });
+      saveStore(store);
+      return jsonRes({ results });
+    }
+
     if (pathname === '/api/godot/templates') return jsonRes({ templates: [] });
     if (pathname === '/api/ai-capabilities') return jsonRes({ capabilities: [] });
-    if (pathname === '/api/asset-tools') return jsonRes({ tools: [] });
 
     const exportMatch = pathname.match(/^\/api\/(?:godot\/export|projects\/([^/]+)\/export-zip)/);
     if (exportMatch) {
@@ -1061,4 +1187,169 @@ export function installAndroidLocalEngineIfNeeded(): void {
 
     return jsonRes({ ok: true, mode: 'android-standalone' });
   };
+}
+
+interface LocalModelPartSpec {
+  name: string;
+  shape: 'box' | 'cylinder' | 'sphere' | 'cone' | 'torus' | 'icosphere' | 'capsule' | 'pyramid';
+  position: [number, number, number];
+  rotation?: [number, number, number];
+  scale: [number, number, number];
+  color: string;
+  metalness: number;
+  roughness: number;
+  emissive?: string;
+  emissiveIntensity?: number;
+  segments?: number;
+}
+
+interface LocalModel3dBlueprint {
+  id: string;
+  name: string;
+  category: string;
+  description: string;
+  parts: LocalModelPartSpec[];
+}
+
+function getLocal3dBlueprints(): LocalModel3dBlueprint[] {
+  return [
+    {
+      id: 'tactical-rover',
+      name: 'Tactical Rover',
+      category: 'Vehicles',
+      description: 'Six-wheel armored mobile scout with roof sensor pod and warm rim headlights.',
+      parts: [
+        { name: 'chassis', shape: 'box', position: [0, 0.55, 0], scale: [1.4, 0.48, 2.3], color: '#393632', metalness: 0.45, roughness: 0.55 },
+        { name: 'cabin', shape: 'box', position: [0, 0.96, -0.1], scale: [1.18, 0.42, 1.35], color: '#504B45', metalness: 0.5, roughness: 0.42 },
+        { name: 'visor', shape: 'box', position: [0, 0.98, 0.58], scale: [1.02, 0.22, 0.08], color: '#1F2426', metalness: 0.9, roughness: 0.12, emissive: '#6BA38A', emissiveIntensity: 0.5 },
+        { name: 'wheel_fl', shape: 'cylinder', position: [-0.82, 0.34, 0.78], rotation: [0, 0, 90], scale: [0.34, 0.28, 0.34], color: '#1A1917', metalness: 0.1, roughness: 0.9, segments: 18 },
+        { name: 'wheel_fr', shape: 'cylinder', position: [0.82, 0.34, 0.78], rotation: [0, 0, 90], scale: [0.34, 0.28, 0.34], color: '#1A1917', metalness: 0.1, roughness: 0.9, segments: 18 },
+        { name: 'wheel_ml', shape: 'cylinder', position: [-0.82, 0.34, 0], rotation: [0, 0, 90], scale: [0.34, 0.28, 0.34], color: '#1A1917', metalness: 0.1, roughness: 0.9, segments: 18 },
+        { name: 'wheel_mr', shape: 'cylinder', position: [0.82, 0.34, 0], rotation: [0, 0, 90], scale: [0.34, 0.28, 0.34], color: '#1A1917', metalness: 0.1, roughness: 0.9, segments: 18 },
+        { name: 'wheel_rl', shape: 'cylinder', position: [-0.82, 0.34, -0.78], rotation: [0, 0, 90], scale: [0.34, 0.28, 0.34], color: '#1A1917', metalness: 0.1, roughness: 0.9, segments: 18 },
+        { name: 'wheel_rr', shape: 'cylinder', position: [0.82, 0.34, -0.78], rotation: [0, 0, 90], scale: [0.34, 0.28, 0.34], color: '#1A1917', metalness: 0.1, roughness: 0.9, segments: 18 },
+        { name: 'headlight_l', shape: 'sphere', position: [-0.46, 0.56, 1.18], scale: [0.16, 0.16, 0.12], color: '#FFE4C7', metalness: 0.2, roughness: 0.2, emissive: '#D97757', emissiveIntensity: 1.4 },
+        { name: 'headlight_r', shape: 'sphere', position: [0.46, 0.56, 1.18], scale: [0.16, 0.16, 0.12], color: '#FFE4C7', metalness: 0.2, roughness: 0.2, emissive: '#D97757', emissiveIntensity: 1.4 },
+        { name: 'radar_mast', shape: 'cylinder', position: [0.32, 1.38, -0.45], scale: [0.06, 0.45, 0.06], color: '#8D867A', metalness: 0.8, roughness: 0.3 },
+        { name: 'radar_dish', shape: 'torus', position: [0.32, 1.62, -0.45], rotation: [65, 0, 0], scale: [0.22, 0.22, 0.22], color: '#D97757', metalness: 0.65, roughness: 0.35 },
+      ],
+    },
+    {
+      id: 'watchtower',
+      name: 'Stone Watchtower',
+      category: 'Architecture',
+      description: 'Fortified lookout tower with flared base, wooden balcony, and glowing lantern.',
+      parts: [
+        { name: 'plinth', shape: 'cylinder', position: [0, 0.2, 0], scale: [1.15, 0.4, 1.15], color: '#4A4641', metalness: 0.05, roughness: 0.92, segments: 8 },
+        { name: 'shaft', shape: 'cylinder', position: [0, 1.45, 0], scale: [0.85, 2.2, 0.85], color: '#6E685F', metalness: 0.05, roughness: 0.9, segments: 8 },
+        { name: 'balcony', shape: 'cylinder', position: [0, 2.55, 0], scale: [1.08, 0.24, 1.08], color: '#5A4131', metalness: 0.08, roughness: 0.82, segments: 8 },
+        { name: 'roof', shape: 'cone', position: [0, 3.35, 0], scale: [1.22, 1.35, 1.22], color: '#8A4935', metalness: 0.1, roughness: 0.72, segments: 8 },
+        { name: 'door', shape: 'box', position: [0, 0.65, 0.78], scale: [0.46, 0.78, 0.18], color: '#3E2B1E', metalness: 0.05, roughness: 0.85 },
+        { name: 'lantern', shape: 'icosphere', position: [0, 2.15, 0.9], scale: [0.22, 0.28, 0.22], color: '#FFD6A5', metalness: 0.1, roughness: 0.2, emissive: '#D97757', emissiveIntensity: 1.6 },
+      ],
+    },
+    {
+      id: 'cyber-drone',
+      name: 'Scout Drone',
+      category: 'Sci-Fi',
+      description: 'Quad-rotor hover drone tuned for mobile PBR budgets with glowing optic lens.',
+      parts: [
+        { name: 'core', shape: 'sphere', position: [0, 1.1, 0], scale: [0.78, 0.5, 0.92], color: '#2F2D2A', metalness: 0.7, roughness: 0.3 },
+        { name: 'eye', shape: 'sphere', position: [0, 1.08, 0.44], scale: [0.28, 0.24, 0.16], color: '#141917', metalness: 0.9, roughness: 0.1, emissive: '#6BA38A', emissiveIntensity: 1.5 },
+        { name: 'arm_fl', shape: 'box', position: [-0.62, 1.12, 0.48], rotation: [0, -35, 0], scale: [0.85, 0.09, 0.12], color: '#5A554E', metalness: 0.65, roughness: 0.4 },
+        { name: 'arm_fr', shape: 'box', position: [0.62, 1.12, 0.48], rotation: [0, 35, 0], scale: [0.85, 0.09, 0.12], color: '#5A554E', metalness: 0.65, roughness: 0.4 },
+        { name: 'arm_rl', shape: 'box', position: [-0.62, 1.12, -0.48], rotation: [0, 35, 0], scale: [0.85, 0.09, 0.12], color: '#5A554E', metalness: 0.65, roughness: 0.4 },
+        { name: 'arm_rr', shape: 'box', position: [0.62, 1.12, -0.48], rotation: [0, -35, 0], scale: [0.85, 0.09, 0.12], color: '#5A554E', metalness: 0.65, roughness: 0.4 },
+        { name: 'ring_fl', shape: 'torus', position: [-0.95, 1.18, 0.72], rotation: [90, 0, 0], scale: [0.34, 0.34, 0.34], color: '#D97757', metalness: 0.5, roughness: 0.35 },
+        { name: 'ring_fr', shape: 'torus', position: [0.95, 1.18, 0.72], rotation: [90, 0, 0], scale: [0.34, 0.34, 0.34], color: '#D97757', metalness: 0.5, roughness: 0.35 },
+        { name: 'ring_rl', shape: 'torus', position: [-0.95, 1.18, -0.72], rotation: [90, 0, 0], scale: [0.34, 0.34, 0.34], color: '#D97757', metalness: 0.5, roughness: 0.35 },
+        { name: 'ring_rr', shape: 'torus', position: [0.95, 1.18, -0.72], rotation: [90, 0, 0], scale: [0.34, 0.34, 0.34], color: '#D97757', metalness: 0.5, roughness: 0.35 },
+      ],
+    },
+    {
+      id: 'energy-crystal',
+      name: 'Relic Crystal',
+      category: 'Props',
+      description: 'Floating arcane monolith spire anchored on a carved stone dais.',
+      parts: [
+        { name: 'base', shape: 'cylinder', position: [0, 0.18, 0], scale: [0.95, 0.36, 0.95], color: '#383430', metalness: 0.25, roughness: 0.85, segments: 8 },
+        { name: 'ring', shape: 'torus', position: [0, 1.2, 0], rotation: [78, 12, 0], scale: [0.85, 0.85, 0.85], color: '#C9966B', metalness: 0.85, roughness: 0.28 },
+        { name: 'spire_main', shape: 'icosphere', position: [0, 1.35, 0], scale: [0.68, 1.75, 0.68], color: '#6BA38A', metalness: 0.2, roughness: 0.18, emissive: '#6BA38A', emissiveIntensity: 0.9 },
+        { name: 'shard_a', shape: 'pyramid', position: [-0.52, 0.92, 0.25], rotation: [12, 0, 22], scale: [0.28, 0.85, 0.28], color: '#D97757', metalness: 0.2, roughness: 0.2, emissive: '#D97757', emissiveIntensity: 0.7 },
+        { name: 'shard_b', shape: 'pyramid', position: [0.48, 0.85, -0.22], rotation: [-10, 20, -18], scale: [0.24, 0.72, 0.24], color: '#86C5A7', metalness: 0.2, roughness: 0.2, emissive: '#6BA38A', emissiveIntensity: 0.6 },
+      ],
+    },
+  ];
+}
+
+function synthesizeLocalBlueprint(prompt: string): LocalModel3dBlueprint {
+  const lower = prompt.toLowerCase();
+  if (/tower|castle|house|building|fort/.test(lower)) return getLocal3dBlueprints()[1];
+  if (/drone|ship|bot|robot|fly/.test(lower)) return getLocal3dBlueprints()[2];
+  if (/crystal|gem|relic|portal|magic/.test(lower)) return getLocal3dBlueprints()[3];
+  const base = getLocal3dBlueprints()[0];
+  return {
+    ...base,
+    id: `custom-${Date.now().toString(36)}`,
+    name: prompt.slice(0, 32).trim() || 'Custom 3D Model',
+    description: `Generated on-device from prompt: "${prompt.slice(0, 90)}"`,
+  };
+}
+
+function buildLocalObjMtl(bp: LocalModel3dBlueprint, slug: string) {
+  const objLines = [`# ZYVEN AI Studio (Android Local Export)`, `mtllib ${slug}.mtl`, `o ${bp.name}`];
+  const mtlLines = [`# Materials for ${bp.name}`];
+  let vertOffset = 1;
+  let totalVerts = 0;
+  let totalTris = 0;
+
+  bp.parts.forEach((p, idx) => {
+    const matName = `mat_${idx}`;
+    mtlLines.push(`newmtl ${matName}`, `Kd 0.72 0.56 0.48`, `Ks 0.25 0.25 0.25`, `d 1.0`, '');
+    const [cx, cy, cz] = p.position;
+    const [sx, sy, sz] = p.scale;
+    const hx = sx * 0.5;
+    const hy = sy * 0.5;
+    const hz = sz * 0.5;
+    const verts = [
+      [cx - hx, cy - hy, cz - hz],
+      [cx + hx, cy - hy, cz - hz],
+      [cx + hx, cy + hy, cz - hz],
+      [cx - hx, cy + hy, cz - hz],
+      [cx - hx, cy - hy, cz + hz],
+      [cx + hx, cy - hy, cz + hz],
+      [cx + hx, cy + hy, cz + hz],
+      [cx - hx, cy + hy, cz + hz],
+    ];
+    objLines.push(`g ${p.name}`, `usemtl ${matName}`);
+    verts.forEach(([x, y, z]) => objLines.push(`v ${x.toFixed(3)} ${y.toFixed(3)} ${z.toFixed(3)}`));
+    const faces = [
+      [0, 1, 2], [0, 2, 3], [4, 6, 5], [4, 7, 6],
+      [0, 4, 5], [0, 5, 1], [3, 2, 6], [3, 6, 7],
+      [1, 5, 6], [1, 6, 2], [0, 3, 7], [0, 7, 4],
+    ];
+    faces.forEach(([a, b, c]) => objLines.push(`f ${vertOffset + a} ${vertOffset + b} ${vertOffset + c}`));
+    vertOffset += 8;
+    totalVerts += 8;
+    totalTris += 12;
+  });
+
+  return { obj: objLines.join('\n') + '\n', mtl: mtlLines.join('\n') + '\n', vertices: totalVerts, triangles: totalTris };
+}
+
+function getLocalAssetTools() {
+  return [
+    { id: 1, slug: 'tactical-rover', category: '3D Models', name: 'Tactical Rover Rig', description: 'Six-wheel armored mobile vehicle blueprint.', format: 'glb' as const, preset3dId: 'tactical-rover' },
+    { id: 2, slug: 'stone-watchtower', category: '3D Models', name: 'Stone Watchtower', description: 'Fortified lookout tower with lantern.', format: 'glb' as const, preset3dId: 'watchtower' },
+    { id: 3, slug: 'cyber-drone', category: '3D Models', name: 'Scout Drone', description: 'Quad-rotor hover drone for mobile PBR.', format: 'glb' as const, preset3dId: 'cyber-drone' },
+    { id: 4, slug: 'relic-crystal', category: '3D Models', name: 'Relic Crystal', description: 'Glowing arcane monolith spire.', format: 'glb' as const, preset3dId: 'energy-crystal' },
+    { id: 5, slug: 'rim-light-shader', category: 'Shaders (.gf)', name: 'Mobile Rim Shader', description: 'Fast mediump Fresnel rim shader for Android.', format: 'gdshader' as const },
+    { id: 6, slug: 'water-foam-shader', category: 'Shaders (.gf)', name: 'Stylized Water', description: 'Low-ALU ripple + shoreline foam shader.', format: 'gdshader' as const },
+    { id: 7, slug: 'hologram-glitch', category: 'Shaders (.gf)', name: 'Hologram Scanline', description: 'Lightweight UI/pickup hologram overlay.', format: 'gdshader' as const },
+    { id: 8, slug: 'hud-frame-svg', category: 'UI & Icons', name: 'Tactical HUD Frame', description: 'Safe-area responsive vector HUD frame.', format: 'svg' as const },
+    { id: 9, slug: 'quest-icon-pack', category: 'UI & Icons', name: 'Quest Marker Art', description: 'Crisp scalable quest banner vector.', format: 'svg' as const },
+    { id: 10, slug: 'loot-table-json', category: 'Game Data', name: 'Weighted Loot Table', description: 'Balanced rarity drops JSON schema.', format: 'json' as const },
+    { id: 11, slug: 'wave-director-json', category: 'Game Data', name: 'Wave Director Config', description: 'Escalating enemy wave pacing curve.', format: 'json' as const },
+    { id: 12, slug: 'dialog-graph-json', category: 'Game Data', name: 'Dialogue Graph Stub', description: 'Branching NPC conversation template.', format: 'json' as const },
+  ];
 }

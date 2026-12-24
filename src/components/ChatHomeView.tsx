@@ -5,9 +5,11 @@ import {
   BookOpen,
   Box,
   Brain,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Copy,
   Download,
   FileCode2,
   FolderPlus,
@@ -19,8 +21,10 @@ import {
   ShieldCheck,
   Smartphone,
   Sparkles,
+  Wifi,
 } from 'lucide-react';
 import type { ProjectRecord } from '../../shared/types.ts';
+import { shouldUseStandaloneAndroidEngine } from '../lib/androidLocalEngine.ts';
 import type {
   AuditFinding,
   ChatArtifactCard,
@@ -30,6 +34,8 @@ import type {
   ReasoningEffort,
   ThinkingTraceBlock,
 } from '../lib/api.ts';
+import { downloadFile } from '../lib/download.ts';
+import { getPuterState } from '../lib/puter.ts';
 
 interface Props {
   threadId: string | null;
@@ -47,23 +53,30 @@ const STARTER_PROMPTS = [
   },
   {
     icon: Box,
-    title: '3D Model + Add to Game',
+    title: '3D Prop + Scene',
     prompt: 'Create a medieval stone watchtower 3D model and add it straight into my game scene',
   },
   {
     icon: Layout,
-    title: 'Amazing Game UI',
+    title: 'Polished Mobile HUD',
     prompt: 'Design a sunlit solarpunk main menu and combat HUD and wire it into my Godot project',
   },
   {
     icon: BookOpen,
-    title: 'Research & Learn .gf',
+    title: 'Learn .gf Shaders',
     prompt: 'Research and learn .gf mobile fragment shader optimization patterns for Godot 4.8 Android',
   },
 ];
 
+function getWarmGreeting(): string {
+  const hour = new Date().getHours();
+  if (hour < 12) return 'Good morning. What are we building?';
+  if (hour < 18) return 'Ready to build something great?';
+  return 'Evening session. Let’s ship a game.';
+}
+
 function renderRichInline(text: string) {
-  const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
+  const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`|\*[^*\n]+\*)/g);
   return parts.map((part, i) => {
     if (part.startsWith('**') && part.endsWith('**')) {
       return (
@@ -79,8 +92,154 @@ function renderRichInline(text: string) {
         </code>
       );
     }
+    if (part.startsWith('*') && part.endsWith('*') && part.length > 2) {
+      return (
+        <em key={i} className="italic text-[#EAE4D9]">
+          {part.slice(1, -1)}
+        </em>
+      );
+    }
     return <span key={i}>{part}</span>;
   });
+}
+
+function CodeBlockCard({ language, code }: { language: string; code: string }) {
+  const [copied, setCopied] = useState(false);
+
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(code);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1600);
+    } catch {
+      // Fallback ignored silently
+    }
+  };
+
+  return (
+    <div className="my-2.5 bg-[#171614] border border-[#F2EEE6]/[0.09] rounded-2xl overflow-hidden shadow-lg shadow-black/20">
+      <div className="flex items-center justify-between gap-2 px-3.5 py-2 bg-[#1D1B19] border-b border-[#F2EEE6]/[0.06]">
+        <span className="font-mono text-[10px] uppercase tracking-wider text-[#E59275]">
+          {language || 'code'}
+        </span>
+        <button
+          type="button"
+          onClick={() => void handleCopy()}
+          className="inline-flex items-center gap-1 text-[11px] font-medium text-[#ABA396] hover:text-[#F2EEE6] transition-colors"
+        >
+          {copied ? (
+            <>
+              <Check className="w-3.5 h-3.5 text-[#6BA38A]" />
+              <span className="text-[#9FD5BA]">Copied</span>
+            </>
+          ) : (
+            <>
+              <Copy className="w-3.5 h-3.5" />
+              <span>Copy</span>
+            </>
+          )}
+        </button>
+      </div>
+      <pre className="p-3.5 overflow-x-auto text-[12px] leading-[1.6] font-mono text-[#EAE4D9] max-h-[380px]">
+        <code>{code}</code>
+      </pre>
+    </div>
+  );
+}
+
+/**
+ * Renders assistant replies as structured Markdown with copyable code block cards,
+ * headings, bullet/numbered lists, bold, italic, and inline code — never raw dumped code.
+ */
+function RichMessageBody({ content }: { content: string }) {
+  const blocks: Array<{ kind: 'text' | 'code'; value: string; lang?: string }> = [];
+  const fenceRegex = /```([a-zA-Z0-9_+#.-]*)\r?\n([\s\S]*?)```/g;
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = fenceRegex.exec(content)) !== null) {
+    if (match.index > lastIndex) {
+      blocks.push({ kind: 'text', value: content.slice(lastIndex, match.index) });
+    }
+    blocks.push({ kind: 'code', lang: match[1] || 'text', value: match[2].replace(/\n$/, '') });
+    lastIndex = fenceRegex.lastIndex;
+  }
+  if (lastIndex < content.length) {
+    blocks.push({ kind: 'text', value: content.slice(lastIndex) });
+  }
+
+  return (
+    <div className="space-y-2 text-[15px] text-[#EAE4D9] leading-[1.68]">
+      {blocks.map((block, bIdx) => {
+        if (block.kind === 'code') {
+          return <CodeBlockCard key={bIdx} language={block.lang || 'code'} code={block.value} />;
+        }
+        const lines = block.value.split(/\r?\n/);
+        const rendered: Array<React.ReactNode> = [];
+        let listBuffer: Array<{ ordered: boolean; text: string }> = [];
+
+        const flushList = (keySuffix: number) => {
+          if (!listBuffer.length) return;
+          const ordered = listBuffer[0].ordered;
+          const items = listBuffer.map((it, idx) => (
+            <li key={idx} className="leading-relaxed">
+              {renderRichInline(it.text)}
+            </li>
+          ));
+          rendered.push(
+            ordered ? (
+              <ol key={`ol-${bIdx}-${keySuffix}`} className="list-decimal list-inside space-y-1 pl-1 text-[#DDD6C8]">
+                {items}
+              </ol>
+            ) : (
+              <ul key={`ul-${bIdx}-${keySuffix}`} className="list-disc list-inside space-y-1 pl-1 text-[#DDD6C8]">
+                {items}
+              </ul>
+            )
+          );
+          listBuffer = [];
+        };
+
+        lines.forEach((line, lIdx) => {
+          const trimmed = line.trim();
+          if (!trimmed) {
+            flushList(lIdx);
+            return;
+          }
+          const heading = trimmed.match(/^(#{1,3})\s+(.+)$/);
+          if (heading) {
+            flushList(lIdx);
+            const cls =
+              heading[1].length === 1
+                ? 'font-editorial text-xl text-[#F2EEE6] pt-1'
+                : 'text-sm font-semibold text-[#F2EEE6] pt-1';
+            rendered.push(
+              <div key={`h-${bIdx}-${lIdx}`} className={cls}>
+                {renderRichInline(heading[2])}
+              </div>
+            );
+            return;
+          }
+          const bullet = trimmed.match(/^[-*•]\s+(.+)$/);
+          if (bullet) {
+            if (listBuffer.length && listBuffer[0].ordered) flushList(lIdx);
+            listBuffer.push({ ordered: false, text: bullet[1] });
+            return;
+          }
+          const numbered = trimmed.match(/^\d+\.\s+(.+)$/);
+          if (numbered) {
+            if (listBuffer.length && !listBuffer[0].ordered) flushList(lIdx);
+            listBuffer.push({ ordered: true, text: numbered[1] });
+            return;
+          }
+          flushList(lIdx);
+          rendered.push(<p key={`p-${bIdx}-${lIdx}`}>{renderRichInline(trimmed)}</p>);
+        });
+        flushList(lines.length);
+        return <div key={bIdx} className="space-y-1.5">{rendered}</div>;
+      })}
+    </div>
+  );
 }
 
 function ChangeRow({ change }: { change: ChatChangeBadge }) {
@@ -118,6 +277,7 @@ function ChangeRow({ change }: { change: ChatChangeBadge }) {
 }
 
 function ArtifactCard({ art, onOpenView }: { art: ChatArtifactCard; onOpenView: (v: string) => void }) {
+  const [dlState, setDlState] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
   const icon =
     art.kind === 'project' ? FolderPlus :
     art.kind === 'model3d' ? Box :
@@ -128,6 +288,20 @@ function ArtifactCard({ art, onOpenView }: { art: ChatArtifactCard; onOpenView: 
     art.kind === 'validation' ? ShieldCheck :
     FileCode2;
   const Icon = icon;
+
+  const handleGet = async () => {
+    if (!art.downloadUrl || dlState === 'saving') return;
+    setDlState('saving');
+    try {
+      const slug = art.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'zyven-export';
+      await downloadFile(art.downloadUrl, `${slug}.zip`);
+      setDlState('saved');
+      window.setTimeout(() => setDlState('idle'), 2200);
+    } catch {
+      setDlState('error');
+      window.setTimeout(() => setDlState('idle'), 2600);
+    }
+  };
 
   return (
     <div className="bg-[#272522] border border-[#F2EEE6]/[0.08] rounded-2xl overflow-hidden animate-pop-in">
@@ -181,13 +355,28 @@ function ArtifactCard({ art, onOpenView }: { art: ChatArtifactCard; onOpenView: 
             </button>
           )}
           {art.downloadUrl && (
-            <a
-              href={art.downloadUrl}
-              className="min-h-[30px] px-2.5 rounded-lg bg-[#D97757]/15 hover:bg-[#D97757] hover:text-[#1F1E1C] text-[#E59275] text-[11px] font-semibold flex items-center gap-1 transition-colors"
+            <button
+              type="button"
+              onClick={() => void handleGet()}
+              className={`min-h-[30px] px-2.5 rounded-lg text-[11px] font-semibold flex items-center gap-1 transition-colors ${
+                dlState === 'saved'
+                  ? 'bg-[#6BA38A]/20 text-[#9FD5BA]'
+                  : dlState === 'error'
+                  ? 'bg-[#C96B6B]/20 text-[#EBA3A3]'
+                  : 'bg-[#D97757]/15 hover:bg-[#D97757] hover:text-[#1F1E1C] text-[#E59275]'
+              }`}
             >
-              <Download className="w-3 h-3" />
-              <span>Get</span>
-            </a>
+              {dlState === 'saved' ? <Check className="w-3 h-3" /> : <Download className="w-3 h-3" />}
+              <span>
+                {dlState === 'saving'
+                  ? 'Saving...'
+                  : dlState === 'saved'
+                  ? 'Saved'
+                  : dlState === 'error'
+                  ? 'Retry'
+                  : 'Get'}
+              </span>
+            </button>
           )}
         </div>
       </div>
@@ -199,7 +388,7 @@ function StepTraceDisclosure({ steps }: { steps: ChatStepTrace[] }) {
   const [open, setOpen] = useState(false);
   if (!steps.length) return null;
   return (
-    <div className="mb-3">
+    <div className="mb-1.5">
       <button
         type="button"
         onClick={() => setOpen((o) => !o)}
@@ -289,7 +478,7 @@ function ThinkingTraceDisclosure({
   const effortLabel = (effort || 'deep').toUpperCase();
 
   return (
-    <div className="mb-1.5">
+    <div className="mb-1">
       <button
         type="button"
         onClick={() => setOpen((o) => !o)}
@@ -303,7 +492,7 @@ function ThinkingTraceDisclosure({
         </span>
       </button>
       {open && (
-        <div className="mt-2 ml-1.5 pl-3.5 border-l border-[#D97757]/30 space-y-2.5 animate-fade-up">
+        <div className="mt-2 ml-1.5 pl-3.5 border-l border-[#D97757]/30 space-y-2 animate-fade-up">
           {blocks.map((b, idx) => (
             <div key={idx} className="bg-[#272522]/70 border border-[#F2EEE6]/[0.06] rounded-xl p-2.5 space-y-1">
               <div className="flex items-center justify-between gap-2 text-[11px]">
@@ -343,9 +532,6 @@ function AuditFindingsPanel({ findings }: { findings: AuditFinding[] }) {
           <span className="text-[11px] text-[#ABA396]">
             {errorCount > 0 && <span className="text-[#E08A8A] mr-1.5">{errorCount} error{errorCount === 1 ? '' : 's'}</span>}
             {warnCount > 0 && <span className="text-[#E5B87A] mr-1.5">{warnCount} warning{warnCount === 1 ? '' : 's'}</span>}
-            {findings.length - errorCount - warnCount > 0 && (
-              <span className="text-[#ABA396]">{findings.length - errorCount - warnCount} note{findings.length - errorCount - warnCount === 1 ? '' : 's'}</span>
-            )}
           </span>
         </div>
         {open ? <ChevronDown className="w-3.5 h-3.5 text-[#7D766B]" /> : <ChevronRight className="w-3.5 h-3.5 text-[#7D766B]" />}
@@ -387,7 +573,23 @@ export function ChatHomeView({ threadId, messages, activeProject, onThreadUpdate
   const [sending, setSending] = useState(false);
   const [liveFeed, setLiveFeed] = useState<Array<{ phase: string; label: string; agentName?: string }>>([]);
   const [error, setError] = useState<string | null>(null);
+  const [aiStatusLabel, setAiStatusLabel] = useState<string>(() =>
+    shouldUseStandaloneAndroidEngine() ? 'Local · Connect AI' : 'Studio Online'
+  );
+  const [aiStatusOnline, setAiStatusOnline] = useState<boolean>(() => !shouldUseStandaloneAndroidEngine());
   const bottomRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    void getPuterState().then((st) => {
+      if (st.signedIn) {
+        setAiStatusLabel(`Puter · ${st.username || 'Online'}`);
+        setAiStatusOnline(true);
+      } else if (!shouldUseStandaloneAndroidEngine()) {
+        setAiStatusLabel('Studio Online');
+        setAiStatusOnline(true);
+      }
+    });
+  }, []);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -464,7 +666,6 @@ export function ChatHomeView({ threadId, messages, activeProject, onThreadUpdate
         }
       } catch (streamErr) {
         if (receivedDone) throw streamErr;
-        // Fall through to non-streaming /api/chat/send below
       }
 
       if (!receivedDone) {
@@ -498,24 +699,41 @@ export function ChatHomeView({ threadId, messages, activeProject, onThreadUpdate
     <div className="flex flex-col min-h-[calc(100vh-116px)] lg:min-h-[calc(100vh-92px)] max-w-[820px] mx-auto w-full">
       {isEmpty ? (
         <div className="flex-1 flex flex-col items-center justify-center py-8 px-2 animate-fade-up">
-          <div className="w-10 h-10 rounded-2xl bg-[#D97757]/15 border border-[#D97757]/30 flex items-center justify-center mb-5">
-            <Sparkles className="w-5 h-5 text-[#D97757]" />
+          <div className="relative mb-5">
+            <div className="absolute inset-0 rounded-2xl bg-[#D97757]/25 blur-xl" />
+            <div className="relative w-12 h-12 rounded-2xl bg-gradient-to-br from-[#D97757]/25 to-[#272522] border border-[#D97757]/40 flex items-center justify-center shadow-lg">
+              <Sparkles className="w-5 h-5 text-[#F0B099]" />
+            </div>
           </div>
+
           <h1 className="font-editorial text-3xl sm:text-4xl font-normal text-[#F2EEE6] text-center tracking-tight">
-            What are we building today?
+            {getWarmGreeting()}
           </h1>
           <p className="text-sm text-[#ABA396] text-center mt-2.5 max-w-md leading-relaxed">
-            Just describe your game. ZYVEN automatically creates the project, dispatches agents, sculpts &amp; places 3D models, designs UI, and syncs to Godot 4.8 mobile.
+            Describe your game, shader, 3D prop, or HUD. ZYVEN builds the files and packages everything cleanly for Godot 4.8 mobile.
           </p>
 
+          <button
+            type="button"
+            onClick={() => onOpenView('connect')}
+            className={`mt-4 inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-medium border transition-colors ${
+              aiStatusOnline
+                ? 'bg-[#6BA38A]/10 border-[#6BA38A]/30 text-[#9FD5BA] hover:bg-[#6BA38A]/20'
+                : 'bg-[#272522] border-[#D97757]/30 text-[#F0B099] hover:border-[#D97757]/60'
+            }`}
+          >
+            <Wifi className="w-3 h-3" />
+            <span>{aiStatusLabel}</span>
+          </button>
+
           {/* Centered Floating Composer */}
-          <div className="w-full max-w-[680px] mt-8">
+          <div className="w-full max-w-[680px] mt-7">
             <form
               onSubmit={(e) => {
                 e.preventDefault();
                 void sendMessage();
               }}
-              className="bg-[#272522] border border-[#F2EEE6]/[0.1] rounded-3xl p-3 shadow-2xl shadow-black/25 focus-within:border-[#D97757]/50 transition-colors"
+              className="bg-[#272522] border border-[#F2EEE6]/[0.1] rounded-3xl p-3 shadow-2xl shadow-black/25 focus-within:border-[#D97757]/55 transition-colors"
             >
               <textarea
                 rows={3}
@@ -527,30 +745,23 @@ export function ChatHomeView({ threadId, messages, activeProject, onThreadUpdate
                     void sendMessage();
                   }
                 }}
-                placeholder="Tell ZYVEN to make a game, 3D model, UI screen, concept art, or research .gf..."
+                placeholder="Tell ZYVEN to build a game, sculpt a 3D prop, design a HUD, or write a .gf shader..."
                 className="w-full bg-transparent resize-none px-2.5 py-1.5 text-[15px] text-[#F2EEE6] placeholder-[#7D766B] focus:outline-none"
               />
               <div className="flex flex-wrap items-center justify-between gap-2 pt-2 px-1">
-                <div className="flex flex-wrap items-center gap-2 text-[11px] text-[#ABA396]">
-                  <EffortSelector value={effort} onChange={setEffort} />
-                  {activeProject && (
-                    <span className="hidden sm:inline text-[#7D766B] truncate max-w-[160px]">
-                      Active: {activeProject.name}
-                    </span>
-                  )}
-                </div>
+                <EffortSelector value={effort} onChange={setEffort} />
                 <button
                   type="submit"
                   disabled={!input.trim() || sending}
                   aria-label="Send message"
-                  className="w-9 h-9 rounded-full bg-[#D97757] hover:bg-[#C46345] disabled:opacity-40 text-[#1F1E1C] flex items-center justify-center transition-all shrink-0"
+                  className="w-9 h-9 rounded-full bg-[#D97757] hover:bg-[#C46345] active:scale-95 disabled:opacity-40 text-[#1F1E1C] flex items-center justify-center transition-all shrink-0"
                 >
                   <ArrowUp className="w-4 h-4 stroke-[2.4]" />
                 </button>
               </div>
             </form>
 
-            {/* Starter Prompts */}
+            {/* Clean 2x2 Starter Prompts */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 mt-4">
               {STARTER_PROMPTS.map((s) => {
                 const Icon = s.icon;
@@ -559,7 +770,7 @@ export function ChatHomeView({ threadId, messages, activeProject, onThreadUpdate
                     key={s.title}
                     type="button"
                     onClick={() => void sendMessage(s.prompt)}
-                    className="text-left p-3.5 rounded-2xl bg-[#272522]/70 hover:bg-[#2E2C28] border border-[#F2EEE6]/[0.06] hover:border-[#D97757]/30 transition-all group"
+                    className="text-left p-3.5 rounded-2xl bg-[#272522]/75 hover:bg-[#2E2C28] active:scale-[0.99] border border-[#F2EEE6]/[0.06] hover:border-[#D97757]/35 transition-all group"
                   >
                     <div className="flex items-center gap-2 text-xs font-semibold text-[#F2EEE6]">
                       <Icon className="w-3.5 h-3.5 text-[#D97757] group-hover:scale-110 transition-transform" />
@@ -581,12 +792,22 @@ export function ChatHomeView({ threadId, messages, activeProject, onThreadUpdate
                 className={`animate-fade-up ${msg.role === 'user' ? 'flex justify-end' : ''}`}
               >
                 {msg.role === 'user' ? (
-                  <div className="max-w-[85%] bg-[#2E2C28] border border-[#F2EEE6]/[0.08] rounded-3xl rounded-br-lg px-4 py-3 text-[15px] text-[#F2EEE6] leading-relaxed">
+                  <div className="max-w-[85%] bg-[#2E2C28] border border-[#F2EEE6]/[0.08] rounded-3xl rounded-br-lg px-4 py-3 text-[15px] text-[#F2EEE6] leading-relaxed shadow-sm">
                     {msg.content}
                   </div>
                 ) : (
                   <div className="space-y-3">
-                    <div className="flex flex-col gap-0.5">
+                    <div className="flex items-center gap-2">
+                      <div className="w-6 h-6 rounded-lg bg-[#D97757]/15 border border-[#D97757]/30 flex items-center justify-center shrink-0">
+                        <Sparkles className="w-3 h-3 text-[#E59275]" />
+                      </div>
+                      <span className="text-xs font-semibold text-[#F2EEE6]">ZYVEN</span>
+                      {activeProject && (
+                        <span className="text-[11px] text-[#7D766B] truncate">· {activeProject.name}</span>
+                      )}
+                    </div>
+
+                    <div className="flex flex-col gap-0.5 pl-1">
                       {msg.metadata.thinkingTrace && msg.metadata.thinkingTrace.length > 0 && (
                         <ThinkingTraceDisclosure
                           blocks={msg.metadata.thinkingTrace}
@@ -598,15 +819,12 @@ export function ChatHomeView({ threadId, messages, activeProject, onThreadUpdate
                       )}
                     </div>
 
-                    <div className="text-[15px] text-[#EAE4D9] leading-[1.68] whitespace-pre-wrap">
-                      {renderRichInline(msg.content)}
-                    </div>
+                    <RichMessageBody content={msg.content} />
 
                     {msg.metadata.auditFindings && msg.metadata.auditFindings.length > 0 && (
                       <AuditFindingsPanel findings={msg.metadata.auditFindings} />
                     )}
 
-                    {/* Color-Coded Added / Changed / Removed Summary */}
                     {msg.metadata.changes && msg.metadata.changes.length > 0 && (
                       <div className="space-y-1.5 pt-1">
                         <div className="text-[11px] uppercase tracking-wider text-[#7D766B] font-medium">
@@ -620,7 +838,6 @@ export function ChatHomeView({ threadId, messages, activeProject, onThreadUpdate
                       </div>
                     )}
 
-                    {/* Generated Artifact Cards (Project, 3D GLB, Image, UI Design, Research, Godot Plugin) */}
                     {msg.metadata.artifacts && msg.metadata.artifacts.length > 0 && (
                       <div className="grid grid-cols-1 sm:grid-cols-2 items-start gap-3 pt-1">
                         {msg.metadata.artifacts.map((art, idx) => (
@@ -633,7 +850,6 @@ export function ChatHomeView({ threadId, messages, activeProject, onThreadUpdate
               </div>
             ))}
 
-            {/* Live streaming work feed ("Reading files...", "Editing scenes/Main.tscn...") */}
             {sending && (
               <div className="bg-[#272522] border border-[#D97757]/30 rounded-2xl p-4 space-y-2.5 animate-fade-up">
                 <div className="flex items-center gap-2 text-xs font-medium text-[#E59275]">
@@ -664,13 +880,12 @@ export function ChatHomeView({ threadId, messages, activeProject, onThreadUpdate
             <div ref={bottomRef} />
           </div>
 
-          {/* Sticky Bottom Composer */}
           <form
             onSubmit={(e) => {
               e.preventDefault();
               void sendMessage();
             }}
-            className="sticky bottom-16 lg:bottom-4 bg-[#272522] border border-[#F2EEE6]/[0.1] rounded-3xl p-2.5 shadow-xl shadow-black/30 space-y-1.5 focus-within:border-[#D97757]/50 transition-colors"
+            className="sticky bottom-16 lg:bottom-4 bg-[#272522] border border-[#F2EEE6]/[0.1] rounded-3xl p-2.5 shadow-xl shadow-black/30 space-y-1.5 focus-within:border-[#D97757]/55 transition-colors"
           >
             <textarea
               rows={1}
@@ -691,7 +906,7 @@ export function ChatHomeView({ threadId, messages, activeProject, onThreadUpdate
                 type="submit"
                 disabled={!input.trim() || sending}
                 aria-label="Send message"
-                className="w-8 h-8 rounded-full bg-[#D97757] hover:bg-[#C46345] disabled:opacity-40 text-[#1F1E1C] flex items-center justify-center shrink-0 transition-colors"
+                className="w-8 h-8 rounded-full bg-[#D97757] hover:bg-[#C46345] active:scale-95 disabled:opacity-40 text-[#1F1E1C] flex items-center justify-center shrink-0 transition-all"
               >
                 <ArrowUp className="w-4 h-4 stroke-[2.4]" />
               </button>
