@@ -1,0 +1,16 @@
+{
+  "appId": "com.zyven.aistudio",
+  "appName": "ZYVEN AI Studio",
+  "webDir": "dist",
+  "bundledWebRuntime": false,
+  "backgroundColor": "#1F1E1C",
+  "android": {
+    "backgroundColor": "#1F1E1C",
+    "allowMixedContent": true,
+    "captureInput": true,
+    "webContentsDebuggingEnabled": false
+  },
+  "server": {
+    "androidScheme": "https"
+  }
+}

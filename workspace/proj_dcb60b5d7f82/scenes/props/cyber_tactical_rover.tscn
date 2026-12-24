@@ -1,0 +1,5 @@
+[gd_scene load_steps=2 format=3]
+
+[ext_resource type="PackedScene" path="res://assets/models/cyber_tactical_rover.glb" id="1_glb"]
+
+[node name="CyberTacticalRover" instance=ExtResource("1_glb")]

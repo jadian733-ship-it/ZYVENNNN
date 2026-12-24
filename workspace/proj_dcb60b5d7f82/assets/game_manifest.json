@@ -1,0 +1,17 @@
+{
+  "project": "Cyberpunk Rain Rpg",
+  "assets": [
+    {
+      "kind": "model3d",
+      "path": "assets/models/cyber_tactical_rover.glb",
+      "name": "Cyber Tactical Rover",
+      "addedAt": "2026-12-24T11:20:24.152Z"
+    },
+    {
+      "kind": "image",
+      "path": "assets/images/ui-frame_make_a_cyberpunk_rain_rpg_in_god.svg",
+      "name": "Make a cyberpunk rain RPG in Godot 4.8 with a ta",
+      "addedAt": "2026-12-24T11:20:24.155Z"
+    }
+  ]
+}

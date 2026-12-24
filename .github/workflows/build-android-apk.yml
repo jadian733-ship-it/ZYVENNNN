@@ -1,0 +1,104 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  android-apk:
+    name: Build Standalone Android APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Java 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Run unit tests & typecheck
+        run: |
+          npm run lint
+          npm test
+
+      - name: Generate app icon
+        run: node build/generate-icon.mjs
+
+      - name: Build standalone Android frontend bundle
+        env:
+          VITE_STANDALONE_ANDROID: 'true'
+        run: npx vite build --base=./
+
+      - name: Install Capacitor & scaffold Android project
+        run: |
+          npm install --no-save @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7
+          if [ ! -d android ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+
+      - name: Configure Android icon, dark theme, and local Termux HTTP support
+        run: |
+          # Allow optional local http://127.0.0.1:3000 (Termux) connection inside the APK
+          MANIFEST="android/app/src/main/AndroidManifest.xml"
+          if ! grep -q "usesCleartextTraffic" "$MANIFEST"; then
+            sed -i 's/<application/<application android:usesCleartextTraffic="true"/' "$MANIFEST"
+          fi
+
+          # Copy ZYVEN icon to Android launcher mipmaps
+          for d in mipmap-mdpi mipmap-hdpi mipmap-xhdpi mipmap-xxhdpi mipmap-xxxhdpi; do
+            mkdir -p "android/app/src/main/res/$d"
+            cp build/icon.png "android/app/src/main/res/$d/ic_launcher.png"
+            cp build/icon.png "android/app/src/main/res/$d/ic_launcher_round.png"
+            cp build/icon.png "android/app/src/main/res/$d/ic_launcher_foreground.png"
+          done
+
+          # Match app window background to ZYVEN warm charcoal (#1F1E1C)
+          COLORS="android/app/src/main/res/values/colors.xml"
+          if [ -f "$COLORS" ]; then
+            sed -i 's/#[0-9A-Fa-f]\{6\}/#1F1E1C/g' "$COLORS" || true
+          fi
+
+      - name: Build installable Android APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Stage APK artifact
+        run: |
+          mkdir -p artifacts
+          cp android/app/build/outputs/apk/debug/app-debug.apk artifacts/ZYVEN-AI-Studio-Android.apk
+          ls -lh artifacts/ZYVEN-AI-Studio-Android.apk
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ZYVEN-AI-Studio-Android-APK
+          path: artifacts/ZYVEN-AI-Studio-Android.apk
+          retention-days: 30
+
+      - name: Attach APK to GitHub Release (on version tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/ZYVEN-AI-Studio-Android.apk

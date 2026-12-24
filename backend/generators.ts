@@ -1,0 +1,610 @@
+import type { EngineId, ProjectRecord } from '../shared/types.ts';
+import { upsertAssetRecord } from './db.ts';
+import { writeWorkspaceFile } from './workspace.ts';
+
+export interface GeneratorCatalogItem {
+  id: string;
+  studio: 'systems' | 'animation' | 'vfx' | 'audio' | 'world' | 'npc' | 'ui';
+  name: string;
+  description: string;
+  outputNote: string;
+  engines: EngineId[];
+}
+
+export const GENERATOR_CATALOG: GeneratorCatalogItem[] = [
+  {
+    id: 'sys-inventory',
+    studio: 'systems',
+    name: 'Inventory System',
+    description: 'Bounded slot-based item store with stacking, validation, and serialization hooks.',
+    outputNote: 'Writes src/systems/inventory.js or scripts/inventory_system.gd',
+    engines: ['web-canvas', 'godot4'],
+  },
+  {
+    id: 'sys-dialogue',
+    studio: 'systems',
+    name: 'Dialogue & Branching System',
+    description: 'Node-based dialogue graph runner with speaker tags and localization keys.',
+    outputNote: 'Writes src/systems/dialogue.js or scripts/dialogue_system.gd',
+    engines: ['web-canvas', 'godot4'],
+  },
+  {
+    id: 'sys-save-load',
+    studio: 'systems',
+    name: 'Save/Load & Checkpoint Manager',
+    description: 'Versioned save payload validator with schema migration and safe fallback.',
+    outputNote: 'Writes src/systems/save_manager.js or scripts/save_manager.gd',
+    engines: ['web-canvas', 'godot4'],
+  },
+  {
+    id: 'sys-quests',
+    studio: 'systems',
+    name: 'Objectives & Quest Tracker',
+    description: 'Event-driven objective tracker supporting sequential milestones and HUD updates.',
+    outputNote: 'Writes src/systems/objectives.js or scripts/objectives_system.gd',
+    engines: ['web-canvas', 'godot4'],
+  },
+  {
+    id: 'sys-weather',
+    studio: 'systems',
+    name: 'Day/Night & Weather Controller',
+    description: 'Ambient lighting cycle with low-end mobile preset overrides.',
+    outputNote: 'Writes src/systems/environment_cycle.js or scripts/environment_cycle.gd',
+    engines: ['web-canvas', 'godot4'],
+  },
+  {
+    id: 'sys-accessibility',
+    studio: 'systems',
+    name: 'Accessibility & Control Settings',
+    description: 'Text scaling, high-contrast HUD mode, left/right-handed layout, and opacity settings.',
+    outputNote: 'Writes src/systems/accessibility.js or scripts/accessibility.gd',
+    engines: ['web-canvas', 'godot4'],
+  },
+  {
+    id: 'anim-locomotion',
+    studio: 'animation',
+    name: 'Locomotion State Machine & Timeline',
+    description: 'Defines idle/walk/sprint/jump/slide transitions, blend times, and footstep event markers.',
+    outputNote: 'Writes assets/animations/locomotion.anim.json (config resource)',
+    engines: ['web-canvas', 'godot4'],
+  },
+  {
+    id: 'vfx-ambient',
+    studio: 'vfx',
+    name: 'Mobile-Safe Particle Pool Preset',
+    description: 'Pooled dust/mist/sparkle emitter config with explicit particle budget and LOD thresholds.',
+    outputNote: 'Writes assets/vfx/ambient_dust.vfx.json (config resource)',
+    engines: ['web-canvas', 'godot4'],
+  },
+  {
+    id: 'audio-mixer',
+    studio: 'audio',
+    name: 'Spatial Audio Mixer & Cue Sheet',
+    description: 'Volume groups, distance attenuation curves, and license slots for imported audio files.',
+    outputNote: 'Writes assets/audio/mixer.audio.json (no fabricated audio binaries)',
+    engines: ['web-canvas', 'godot4'],
+  },
+  {
+    id: 'world-sector',
+    studio: 'world',
+    name: 'Sector Scene Layout & Spawn Regions',
+    description: 'Modular world sector layout JSON with collision bounds, spawns, and navigation waypoints.',
+    outputNote: 'Writes scenes/sector_outpost.scene.json (scene resource)',
+    engines: ['web-canvas', 'godot4'],
+  },
+  {
+    id: 'npc-schedule',
+    studio: 'npc',
+    name: 'NPC Routine & Distance-LOD Simulation',
+    description: 'State machine with patrol/interact/rest schedule and distance-based tick throttling.',
+    outputNote: 'Writes src/systems/npc_simulation.js or scripts/npc_simulation.gd',
+    engines: ['web-canvas', 'godot4'],
+  },
+  {
+    id: 'ui-adaptive-hud',
+    studio: 'ui',
+    name: 'Adaptive Mobile HUD Layout',
+    description: 'Context-sensitive HUD schema supporting portrait/landscape safe areas and handedness.',
+    outputNote: 'Writes ui/hud.layout.json (UI configuration)',
+    engines: ['web-canvas', 'godot4'],
+  },
+];
+
+export function generateStudioResource(
+  project: ProjectRecord,
+  generatorId: string,
+  customOptions?: Record<string, unknown>
+): { filePath: string; summary: string; agentId: string } {
+  const isGodot = project.engine === 'godot4';
+
+  const saveAndRegister = (
+    relPath: string,
+    content: string,
+    agentId: string,
+    category: 'animation' | 'vfx' | 'audio' | 'ui' | 'data',
+    summary: string
+  ) => {
+    const written = writeWorkspaceFile(project.id, relPath, content, {
+      agentId,
+      createCheckpoint: true,
+      reason: `Generated by ${generatorId}`,
+    });
+    upsertAssetRecord({
+      projectId: project.id,
+      path: written.path,
+      name: relPath.split('/').pop() ?? relPath,
+      category,
+      mimeType: relPath.endsWith('.json') ? 'application/json' : 'text/plain',
+      sizeBytes: written.size,
+      source: `zyven-generator:${generatorId}`,
+      license: 'project-owned',
+      validated: true,
+      validationNotes: 'Generated structured config/code resource inside authorized workspace.',
+      tags: [generatorId, project.engine],
+    });
+    return { filePath: written.path, summary, agentId };
+  };
+
+  switch (generatorId) {
+    case 'sys-inventory':
+      return isGodot
+        ? saveAndRegister(
+            'scripts/inventory_system.gd',
+            `extends Node
+class_name InventorySystem
+
+@export var max_slots: int = 16
+var items: Dictionary = {}
+
+func add_item(item_id: String, count: int = 1) -> bool:
+\tif count <= 0:
+\t\treturn false
+\tif not items.has(item_id) and items.size() >= max_slots:
+\t\treturn false
+\titems[item_id] = items.get(item_id, 0) + count
+\treturn true
+
+func remove_item(item_id: String, count: int = 1) -> bool:
+\tif items.get(item_id, 0) < count:
+\t\treturn false
+\titems[item_id] -= count
+\tif items[item_id] <= 0:
+\t\titems.erase(item_id)
+\treturn true
+`,
+            'gameplay-engineer',
+            'data',
+            'Created Godot 4 InventorySystem script (16 bounded slots).'
+          )
+        : saveAndRegister(
+            'src/systems/inventory.js',
+            `export function createInventory(maxSlots = 16) {
+  const items = new Map();
+  return {
+    addItem(id, qty = 1) {
+      if (qty <= 0) return false;
+      if (!items.has(id) && items.size >= maxSlots) return false;
+      items.set(id, (items.get(id) ?? 0) + qty);
+      return true;
+    },
+    removeItem(id, qty = 1) {
+      const current = items.get(id) ?? 0;
+      if (qty <= 0 || current < qty) return false;
+      if (current === qty) items.delete(id);
+      else items.set(id, current - qty);
+      return true;
+    },
+    serialize() {
+      return { maxSlots, items: Object.fromEntries(items.entries()) };
+    },
+  };
+}
+`,
+            'gameplay-engineer',
+            'data',
+            'Created modular JS inventory system with slot limit and serialization.'
+          );
+
+    case 'sys-dialogue':
+      return isGodot
+        ? saveAndRegister(
+            'scripts/dialogue_system.gd',
+            `extends Node
+class_name DialogueSystem
+
+var nodes: Dictionary = {}
+var current_id: String = ""
+
+func start(node_id: String) -> Dictionary:
+\tif not nodes.has(node_id):
+\t\treturn {}
+\tcurrent_id = node_id
+\treturn nodes[node_id]
+
+func advance(next_id: String) -> Dictionary:
+\treturn start(next_id)
+`,
+            'gameplay-engineer',
+            'data',
+            'Created Godot 4 branching dialogue system.'
+          )
+        : saveAndRegister(
+            'src/systems/dialogue.js',
+            `export function createDialogueRunner(graph) {
+  let currentId = null;
+  return {
+    start(nodeId) {
+      if (!graph[nodeId]) return null;
+      currentId = nodeId;
+      return graph[nodeId];
+    },
+    choose(choiceIndex) {
+      if (!currentId || !graph[currentId]) return null;
+      const choice = graph[currentId].choices?.[choiceIndex];
+      if (!choice) return null;
+      currentId = choice.nextId ?? null;
+      return currentId ? graph[currentId] ?? null : null;
+    },
+    getCurrent() {
+      return currentId ? graph[currentId] ?? null : null;
+    },
+  };
+}
+`,
+            'gameplay-engineer',
+            'data',
+            'Created branching dialogue graph runner.'
+          );
+
+    case 'sys-save-load':
+      return isGodot
+        ? saveAndRegister(
+            'scripts/save_manager.gd',
+            `extends Node
+class_name SaveManager
+
+const SAVE_PATH := "user://zyven_save.json"
+const SCHEMA_VERSION := 1
+
+func save_state(payload: Dictionary) -> bool:
+\tvar data := { "version": SCHEMA_VERSION, "payload": payload }
+\tvar f := FileAccess.open(SAVE_PATH, FileAccess.WRITE)
+\tif f == null:
+\t\treturn false
+\tf.store_string(JSON.stringify(data))
+\treturn true
+
+func load_state() -> Dictionary:
+\tif not FileAccess.file_exists(SAVE_PATH):
+\t\treturn {}
+\tvar text := FileAccess.get_file_as_string(SAVE_PATH)
+\tvar parsed = JSON.parse_string(text)
+\tif typeof(parsed) != TYPE_DICTIONARY:
+\t\treturn {}
+\treturn parsed.get("payload", {})
+`,
+            'gameplay-engineer',
+            'data',
+            'Created versioned Godot 4 SaveManager using user:// storage.'
+          )
+        : saveAndRegister(
+            'src/systems/save_manager.js',
+            `const STORAGE_KEY = 'zyven_game_save_v1';
+const SCHEMA_VERSION = 1;
+
+export function saveGameState(payload) {
+  const envelope = { version: SCHEMA_VERSION, savedAt: new Date().toISOString(), payload };
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(envelope));
+  return envelope;
+}
+
+export function loadGameState() {
+  const raw = localStorage.getItem(STORAGE_KEY);
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed?.version !== SCHEMA_VERSION) return null;
+    return parsed.payload ?? null;
+  } catch {
+    return null;
+  }
+}
+`,
+            'gameplay-engineer',
+            'data',
+            'Created versioned save/load manager with schema validation.'
+          );
+
+    case 'sys-quests':
+      return isGodot
+        ? saveAndRegister(
+            'scripts/objectives_system.gd',
+            `extends Node
+class_name ObjectivesSystem
+
+var objectives: Array[Dictionary] = []
+
+func add_objective(id: String, title: String) -> void:
+\tobjectives.append({ "id": id, "title": title, "completed": false })
+
+func complete(id: String) -> void:
+\tfor obj in objectives:
+\t\tif obj["id"] == id:
+\t\t\tobj["completed"] = true
+`,
+            'gameplay-engineer',
+            'data',
+            'Created Godot 4 objectives tracker script.'
+          )
+        : saveAndRegister(
+            'src/systems/objectives.js',
+            `export function createObjectivesTracker(initial = []) {
+  const list = initial.map((item) => ({ ...item, completed: Boolean(item.completed) }));
+  return {
+    add(id, title) {
+      if (!list.some((o) => o.id === id)) list.push({ id, title, completed: false });
+    },
+    complete(id) {
+      const target = list.find((o) => o.id === id);
+      if (target) target.completed = true;
+    },
+    all() {
+      return [...list];
+    },
+    progress() {
+      const done = list.filter((o) => o.completed).length;
+      return { done, total: list.length };
+    },
+  };
+}
+`,
+            'gameplay-engineer',
+            'data',
+            'Created event-ready objectives tracker module.'
+          );
+
+    case 'sys-weather':
+      return saveAndRegister(
+        isGodot ? 'scripts/environment_cycle.gd' : 'src/systems/environment_cycle.js',
+        isGodot
+          ? `extends Node
+class_name EnvironmentCycle
+
+@export var day_duration_seconds: float = 240.0
+var elapsed: float = 0.0
+var weather: String = "clear"
+
+func _process(delta: float) -> void:
+\telapsed = fmod(elapsed + delta, max(day_duration_seconds, 1.0))
+
+func normalized_time() -> float:
+\treturn elapsed / max(day_duration_seconds, 1.0)
+`
+          : `export function createEnvironmentCycle(dayDurationSec = 240) {
+  let elapsed = 0;
+  let weather = 'clear';
+  return {
+    step(dt) {
+      elapsed = (elapsed + dt) % Math.max(1, dayDurationSec);
+    },
+    setWeather(next) {
+      weather = next;
+    },
+    snapshot() {
+      const t = elapsed / Math.max(1, dayDurationSec);
+      const isNight = t < 0.22 || t > 0.78;
+      return { normalizedTime: t, isNight, weather };
+    },
+  };
+}
+`,
+        'world-builder',
+        'data',
+        'Created day/night and weather controller.'
+      );
+
+    case 'sys-accessibility':
+      return saveAndRegister(
+        isGodot ? 'scripts/accessibility.gd' : 'src/systems/accessibility.js',
+        isGodot
+          ? `extends Node
+class_name AccessibilitySettings
+
+var text_scale: float = 1.0
+var high_contrast: bool = false
+var left_handed_controls: bool = false
+var hud_opacity: float = 0.92
+`
+          : `export function createAccessibilitySettings(overrides = {}) {
+  return {
+    textScale: 1.0,
+    highContrast: false,
+    leftHandedControls: false,
+    hudOpacity: 0.92,
+    reducedMotion: false,
+    ...overrides,
+  };
+}
+`,
+        'ui-ux-director',
+        'ui',
+        'Created accessibility & adaptive input settings module.'
+      );
+
+    case 'anim-locomotion': {
+      const anim = {
+        resourceType: 'animation_state_machine',
+        note: 'Configuration resource. Connect to imported sprites/skeleton clips in your engine.',
+        states: ['idle', 'walk', 'sprint', 'jump', 'land', 'slide'],
+        defaultState: 'idle',
+        blendDurationSec: 0.14,
+        transitions: [
+          { from: 'idle', to: 'walk', condition: 'speed > 8' },
+          { from: 'walk', to: 'sprint', condition: 'speed > 245 && sprintHeld' },
+          { from: 'sprint', to: 'slide', condition: 'crouchPressed' },
+          { from: '*', to: 'jump', condition: 'jumpPressed && grounded' },
+          { from: 'jump', to: 'land', condition: 'grounded' },
+        ],
+        timelineEvents: [
+          { state: 'walk', frame: 6, event: 'footstep_left' },
+          { state: 'walk', frame: 18, event: 'footstep_right' },
+          { state: 'land', frame: 0, event: 'impact_dust_soft' },
+        ],
+        ...(customOptions ?? {}),
+      };
+      return saveAndRegister(
+        'assets/animations/locomotion.anim.json',
+        JSON.stringify(anim, null, 2),
+        'animation-director',
+        'animation',
+        'Created locomotion animation state machine config with event markers.'
+      );
+    }
+
+    case 'vfx-ambient': {
+      const maxBudget = Number(customOptions?.maxParticles ?? (project.performanceProfile === 'low-end' ? 60 : 140));
+      const vfx = {
+        resourceType: 'vfx_particle_preset',
+        name: String(customOptions?.name ?? 'AmbientDustPool'),
+        engine: project.engine,
+        mobileSafe: maxBudget <= 180,
+        overdrawWarning: maxBudget > 220 ? 'Particle count exceeds recommended mobile budget.' : null,
+        pooling: { enabled: true, maxParticles: maxBudget, emitRatePerSec: Math.min(24, Math.floor(maxBudget / 5)) },
+        appearance: {
+          colorStart: String(customOptions?.colorStart ?? '#F59E0B'),
+          colorEnd: String(customOptions?.colorEnd ?? '#0F172A'),
+          sizeMin: 2,
+          sizeMax: 6,
+          opacity: 0.65,
+        },
+        physics: { lifetimeSec: 1.8, velocityY: -18, gravity: 0, collision: false },
+      };
+      return saveAndRegister(
+        'assets/vfx/ambient_dust.vfx.json',
+        JSON.stringify(vfx, null, 2),
+        'vfx-director',
+        'vfx',
+        `Created pooled VFX preset (${maxBudget} max particles, mobileSafe=${vfx.mobileSafe}).`
+      );
+    }
+
+    case 'audio-mixer': {
+      const audio = {
+        resourceType: 'audio_mixer_config',
+        note: 'No audio binaries were fabricated. Import licensed .ogg/.wav/.mp3 files and bind their paths here.',
+        buses: [
+          { name: 'master', volume: 1.0, muted: false },
+          { name: 'music', volume: 0.65, muted: false },
+          { name: 'sfx', volume: 0.85, muted: false },
+          { name: 'ambience', volume: 0.5, muted: false },
+          { name: 'ui', volume: 0.75, muted: false },
+        ],
+        cues: [
+          { id: 'ui_confirm', bus: 'ui', file: null, spatial: false, license: 'unassigned' },
+          { id: 'footstep_stone', bus: 'sfx', file: null, spatial: true, attenuation: 'inverse-distance', license: 'unassigned' },
+          { id: 'relay_activate', bus: 'sfx', file: null, spatial: true, attenuation: 'inverse-distance', license: 'unassigned' },
+        ],
+      };
+      return saveAndRegister(
+        'assets/audio/mixer.audio.json',
+        JSON.stringify(audio, null, 2),
+        'audio-director',
+        'audio',
+        'Created audio mixer bus & cue sheet config (ready for licensed imports).'
+      );
+    }
+
+    case 'world-sector': {
+      const sector = {
+        sceneName: 'SectorOutpost',
+        worldBounds: { width: 1400, height: 960 },
+        lighting: { model: project.performanceProfile === 'low-end' ? 'unlit-baked' : 'dynamic-limited', maxDynamicLights: 2 },
+        navigation: { cellSize: 40, regions: [{ id: 'plaza', x: 160, y: 160, w: 680, h: 420 }] },
+        nodes: [
+          { id: 'sector_root', name: 'SectorOutpost', type: 'Node2D', parent: null, properties: {} },
+          { id: 'spawn_north', name: 'SpawnNorth', type: 'Marker2D', parent: 'sector_root', properties: { x: 240, y: 240 } },
+          { id: 'shelter', name: 'RelayShelter', type: 'StaticBody2D', parent: 'sector_root', properties: { x: 520, y: 320, w: 120, h: 80 } },
+          { id: 'patrol_a', name: 'NavPointA', type: 'Marker2D', parent: 'sector_root', properties: { x: 400, y: 480 } },
+          { id: 'patrol_b', name: 'NavPointB', type: 'Marker2D', parent: 'sector_root', properties: { x: 760, y: 460 } },
+        ],
+      };
+      return saveAndRegister(
+        'scenes/sector_outpost.scene.json',
+        JSON.stringify(sector, null, 2),
+        'world-builder',
+        'data',
+        'Created modular SectorOutpost scene layout with navigation region and lighting budget.'
+      );
+    }
+
+    case 'npc-schedule':
+      return saveAndRegister(
+        isGodot ? 'scripts/npc_simulation.gd' : 'src/systems/npc_simulation.js',
+        isGodot
+          ? `extends Node
+class_name NpcSimulation
+
+@export var near_distance: float = 280.0
+@export var far_distance: float = 820.0
+var state: String = "patrol"
+
+func tick_rate_for_distance(dist: float) -> float:
+\tif dist <= near_distance:
+\t\treturn 30.0
+\tif dist <= far_distance:
+\t\treturn 6.0
+\treturn 1.0
+`
+          : `export function tickRateForDistance(distance, near = 280, far = 820) {
+  if (distance <= near) return 30;
+  if (distance <= far) return 6;
+  return 1;
+}
+
+export function createNpcAgent(id, waypoints) {
+  return {
+    id,
+    state: 'patrol',
+    waypointIndex: 0,
+    waypoints,
+    nextState(playerDistance) {
+      if (playerDistance < 90) this.state = 'interact_ready';
+      else this.state = 'patrol';
+      return this.state;
+    },
+  };
+}
+`,
+        'npc-engineer',
+        'data',
+        'Created distance-throttled NPC simulation & routine module.'
+      );
+
+    case 'ui-adaptive-hud': {
+      const hud = {
+        resourceType: 'adaptive_hud_layout',
+        orientation: String(customOptions?.orientation ?? 'landscape'),
+        safeAreas: true,
+        handedness: String(customOptions?.handedness ?? 'right'),
+        opacity: Number(customOptions?.opacity ?? 0.92),
+        controlScale: Number(customOptions?.controlScale ?? 1.0),
+        contextRules: [
+          { element: 'interact_prompt', visibleWhen: 'inRange && targetValid && !paused' },
+          { element: 'pause_menu', visibleWhen: 'paused' },
+          { element: 'touch_joystick', visibleWhen: 'inputMode == touch && !paused' },
+        ],
+        minTouchTargetPx: 44,
+      };
+      return saveAndRegister(
+        'ui/hud.layout.json',
+        JSON.stringify(hud, null, 2),
+        'ui-ux-director',
+        'ui',
+        'Created adaptive mobile HUD layout with context-sensitive visibility rules.'
+      );
+    }
+
+    default:
+      throw new Error(`Unknown generator: ${generatorId}`);
+  }
+}

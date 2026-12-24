@@ -1,0 +1,26 @@
+[gd_scene load_steps=2 format=3]
+
+[ext_resource type="Theme" path="res://assets/themes/zyven_ui_solarpunk.tres" id="1_theme"]
+
+[node name="DesignedUI" type="CanvasLayer"]
+
+[node name="SafeRoot" type="MarginContainer" parent="."]
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+offset_left = 20.0
+offset_top = 20.0
+offset_right = -20.0
+offset_bottom = -20.0
+theme = ExtResource("1_theme")
+
+[node name="TopBar" type="HBoxContainer" parent="SafeRoot"]
+layout_mode = 2
+size_flags_vertical = 0
+
+[node name="StatusPanel" type="PanelContainer" parent="SafeRoot/TopBar"]
+layout_mode = 2
+
+[node name="TitleLabel" type="Label" parent="SafeRoot/TopBar/StatusPanel"]
+layout_mode = 2
+text = "Cyberpunk Rain Rpg — HUD"

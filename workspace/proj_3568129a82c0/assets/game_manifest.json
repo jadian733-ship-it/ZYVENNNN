@@ -1,0 +1,17 @@
+{
+  "project": "Audit Architecture Check",
+  "assets": [
+    {
+      "kind": "model3d",
+      "path": "assets/models/audit_my_godot_4_8_game_architecture.glb",
+      "name": "Audit my Godot 4.8 game architecture and c",
+      "addedAt": "2026-12-24T11:42:14.511Z"
+    },
+    {
+      "kind": "image",
+      "path": "assets/images/concept-banner_audit_my_godot_4_8_game_architec.svg",
+      "name": "Audit my Godot 4.8 game architecture and check f",
+      "addedAt": "2026-12-24T11:42:14.517Z"
+    }
+  ]
+}

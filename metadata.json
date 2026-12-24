@@ -1,0 +1,6 @@
+{
+  "name": "ZYVEN AI Studio",
+  "description": "Autonomous AI game-development studio with Android/Termux support, multi-agent orchestration, real workspace editing, engine adapters, QA validation, and MCP integration.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

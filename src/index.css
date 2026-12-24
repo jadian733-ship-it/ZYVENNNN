@@ -1,0 +1,137 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-serif: "Newsreader", Georgia, Cambria, "Times New Roman", serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  --color-canvas: #1f1e1c;
+  --color-sidebar: #171614;
+  --color-surface: #272522;
+  --color-elevated: #2e2c28;
+  --color-hairline: rgba(255, 248, 236, 0.08);
+  --color-ink: #f2eee6;
+  --color-ink-muted: #aba396;
+  --color-ink-subtle: #7d766b;
+  --color-accent: #d97757;
+  --color-accent-hover: #c46345;
+  --color-sage: #6ba38a;
+}
+
+@layer base {
+  html,
+  body {
+    background-color: #1f1e1c;
+    color: #f2eee6;
+    font-family: "Inter", ui-sans-serif, system-ui, -apple-system, sans-serif;
+    overflow-x: hidden;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  h1.editorial,
+  .font-editorial {
+    font-family: "Newsreader", Georgia, Cambria, "Times New Roman", serif;
+    letter-spacing: -0.015em;
+  }
+
+  code,
+  pre,
+  textarea.code-input {
+    font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+
+  *:focus-visible {
+    outline: 2px solid #d97757;
+    outline-offset: 2px;
+  }
+}
+
+@keyframes zyvenFadeUp {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes zyvenPopIn {
+  from {
+    opacity: 0;
+    transform: scale(0.97) translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+@keyframes zyvenDotBounce {
+  0%, 80%, 100% {
+    transform: translateY(0);
+    opacity: 0.4;
+  }
+  40% {
+    transform: translateY(-4px);
+    opacity: 1;
+  }
+}
+
+.animate-fade-up {
+  animation: zyvenFadeUp 0.36s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.animate-pop-in {
+  animation: zyvenPopIn 0.28s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.thinking-dot {
+  animation: zyvenDotBounce 1.2s ease-in-out infinite;
+}
+
+.thinking-dot:nth-child(2) {
+  animation-delay: 0.16s;
+}
+
+.thinking-dot:nth-child(3) {
+  animation-delay: 0.32s;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-fade-up,
+  .animate-pop-in,
+  .thinking-dot {
+    animation: none;
+  }
+}
+
+/* Warm subtle scrollbars */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #3b3833;
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #4e4a44;
+}
+
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}

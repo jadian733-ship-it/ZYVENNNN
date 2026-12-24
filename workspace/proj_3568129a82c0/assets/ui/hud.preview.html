@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Audit Architecture Check — hud</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    min-height: 100vh; display: flex; flex-direction: column; justify-content: space-between;
+    padding: 20px; font-family: Inter, system-ui, sans-serif;
+    background: radial-gradient(circle at 20% 20%, #2A2825, #1F1E1C); color: #F2EEE6;
+  }
+  .card { background: #2A2825ee; border: 1px solid #454039; border-radius: 14px; padding: 14px 16px; }
+  .row { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .bar-track { height: 8px; border-radius: 99px; background: #454039; overflow: hidden; margin-top: 6px; width: 170px; }
+  .bar-fill { height: 100%; background: #D97757; border-radius: 99px; }
+  .badge { font-size: 12px; padding: 6px 12px; border-radius: 99px; border: 1px solid #454039; background: #1F1E1C; color: #ABA396; }
+  .btn { font-size: 13px; font-weight: 600; padding: 10px 18px; border-radius: 10px; border: none; background: #D97757; color: #1b1614; cursor: pointer; }
+  .btn.alt { background: #2A2825; color: #F2EEE6; border: 1px solid #454039; }
+  h1 { font-family: Georgia, serif; font-size: 28px; font-weight: 500; letter-spacing: -0.02em; }
+  .meta { font-size: 11px; color: #ABA396; text-transform: uppercase; letter-spacing: 0.08em; }
+</style>
+</head>
+<body>
+  <div class="row">
+    <div style="display:flex;gap:12px;flex-wrap:wrap;">
+      <div class="card"><div class="row"><span class="meta">Health</span><span style="font-size:12px;font-weight:600">84%</span></div><div class="bar-track"><div class="bar-fill" style="width:84%;background:#D97757"></div></div></div><div class="card"><div class="row"><span class="meta">Stamina</span><span style="font-size:12px;font-weight:600">68%</span></div><div class="bar-track"><div class="bar-fill" style="width:68%;background:#6BA38A"></div></div></div>
+      
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;">
+      <span class="badge">Objective: Reach the Relay</span><span class="badge">Relics · <strong style="color:#F2EEE6">3 / 5</strong></span>
+    </div>
+  </div>
+  <div class="card row">
+    <span class="meta">Safe-area responsive · Warm Terracotta</span>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;">
+      <button class="btn ">Dash</button>
+    </div>
+  </div>
+</body>
+</html>
