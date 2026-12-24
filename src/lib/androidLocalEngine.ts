@@ -5,10 +5,8 @@
  * (VITE_STANDALONE_ANDROID=true or Capacitor native shell) so the app
  * works 100% locally on Android with zero website hosting required.
  *
- * Stores projects, files, chat threads, learned .gf notes, and settings
- * in localStorage on the device. If a user optionally configures a local
- * Termux/PC server URL in `localStorage.zyven_remote_server`, requests
- * proxy to it automatically.
+ * Returns exact typed payload shapes for every studio route so no nav
+ * screen ever crashes or shows a blank grey screen.
  */
 
 type JsonObj = Record<string, unknown>;
@@ -58,17 +56,53 @@ interface LocalKnowledge {
   createdAt: string;
 }
 
+interface LocalPairingCode {
+  code: string;
+  label: string;
+  expiresAt: string;
+}
+
+interface LocalCliToken {
+  id: string;
+  label: string;
+  prefix: string;
+  platform: string;
+  createdAt: string;
+  lastUsedAt: string | null;
+}
+
 interface LocalStore {
   projects: LocalProject[];
-  files: Record<string, Record<string, string>>; // projectId -> relPath -> content
+  files: Record<string, Record<string, string>>;
   threads: LocalThread[];
   messages: Record<string, LocalMessage[]>;
   knowledge: LocalKnowledge[];
+  pairingCodes: LocalPairingCode[];
+  cliTokens: LocalCliToken[];
   activeProjectId: string | null;
+  permissionMode: string;
+  defaultProvider: string;
 }
 
-const STORAGE_KEY = 'zyven_android_local_store_v1';
-const REMOTE_SERVER_KEY = 'zyven_remote_server';
+const STORAGE_KEY = 'zyven_android_local_store_v2';
+export const REMOTE_SERVER_KEY = 'zyven_remote_server';
+
+export function getRemoteServerUrl(): string {
+  try {
+    return (localStorage.getItem(REMOTE_SERVER_KEY) || '').trim().replace(/\/+$/, '');
+  } catch {
+    return '';
+  }
+}
+
+export function setRemoteServerUrl(url: string): void {
+  const cleaned = url.trim().replace(/\/+$/, '');
+  if (!cleaned) {
+    localStorage.removeItem(REMOTE_SERVER_KEY);
+  } else {
+    localStorage.setItem(REMOTE_SERVER_KEY, cleaned);
+  }
+}
 
 const SKILL_DOMAINS = [
   'Gameplay', 'Combat AI', 'Physics', 'Shaders (.gf)', 'UI & HUD',
@@ -105,6 +139,22 @@ function makeId(prefix: string): string {
   return `${prefix}_${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36).slice(-4)}`;
 }
 
+function makePairingCode(): string {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const pick = () => chars[Math.floor(Math.random() * chars.length)];
+  return `${pick()}${pick()}${pick()}-${pick()}${pick()}${pick()}`;
+}
+
+function scaffoldGodotFiles(name: string, prompt: string): Record<string, string> {
+  return {
+    'project.godot': `; Generated locally on Android by ZYVEN AI Studio\nconfig_version=5\n\n[application]\nconfig/name="${name}"\nrun/main_scene="res://scenes/Main.tscn"\nconfig/features=PackedStringArray("4.8", "Mobile")\n\n[rendering]\nrenderer/rendering_method="mobile"\n`,
+    'scenes/Main.tscn': `[gd_scene load_steps=2 format=3]\n\n[ext_resource type="Script" path="res://scripts/main.gd" id="1_main"]\n\n[node name="Main" type="Node3D"]\nscript = ExtResource("1_main")\n\n[node name="HUD" type="CanvasLayer" parent="."]\n`,
+    'scripts/main.gd': `extends Node3D\n# ${prompt.slice(0, 90)}\n\nfunc _ready() -> void:\n\tprint("ZYVEN Godot 4.8 Mobile ready: ${name}")\n`,
+    'shaders/mobile_rim.gf': `// Godot 4.8 mobile fragment shader (.gf)\n// mediump precision tuned for Android GPUs\nshader_type spatial;\nrender_mode unshaded;\nuniform vec3 rim_color : source_color = vec3(0.85, 0.47, 0.34);\nvoid fragment() {\n\tfloat ndv = clamp(dot(NORMAL, VIEW), 0.0, 1.0);\n\tALBEDO = rim_color * pow(1.0 - ndv, 2.5);\n}\n`,
+    'architecture/REASONING_PLAN.md': `# Local Execution Plan — ${name}\n\n- Built completely on-device inside ZYVEN Android App.\n- Request: ${prompt}\n- Target: Godot 4.8 Mobile Renderer\n`,
+  };
+}
+
 function loadStore(): LocalStore {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
@@ -112,9 +162,29 @@ function loadStore(): LocalStore {
   } catch {
     // Reset corrupted storage
   }
+  const starterId = 'proj_starter_mobile';
+  const starter: LocalProject = {
+    id: starterId,
+    name: 'Starter Mobile Game',
+    slug: 'starter-mobile-game',
+    description: 'Godot 4.8 Mobile starter project ready on your Android phone.',
+    vision: 'Build fast, offline-first Godot 4.8 games directly from your phone.',
+    engine: 'godot4',
+    engineVersion: '4.8',
+    targetPlatform: 'android-mobile',
+    genre: 'action-adventure',
+    artDirection: 'warm-stylized',
+    cameraStyle: '3d-third-person',
+    performanceProfile: 'balanced',
+    multiplayerEnabled: false,
+    permissionMode: 'AUTONOMOUS',
+    status: 'active',
+    createdAt: nowIso(),
+    updatedAt: nowIso(),
+  };
   const initial: LocalStore = {
-    projects: [],
-    files: {},
+    projects: [starter],
+    files: { [starterId]: scaffoldGodotFiles(starter.name, starter.vision) },
     threads: [],
     messages: {},
     knowledge: [
@@ -126,7 +196,11 @@ function loadStore(): LocalStore {
         createdAt: nowIso(),
       },
     ],
-    activeProjectId: null,
+    pairingCodes: [],
+    cliTokens: [],
+    activeProjectId: starterId,
+    permissionMode: 'AUTONOMOUS',
+    defaultProvider: 'puter',
   };
   saveStore(initial);
   return initial;
@@ -150,11 +224,14 @@ function decodeSkill(id1Based: number) {
     id: idx + 1,
     code: `ZYV-${String(idx + 1).padStart(6, '0')}`,
     title: `${mechanic} · ${domain} (v${variant})`,
+    name: `${mechanic} · ${domain} (v${variant})`,
     engineId: engine.id,
     engineLabel: engine.label,
     domain,
+    category: domain,
     ext: engine.ext,
     summary: `Production ${engine.label} implementation for ${mechanic.toLowerCase()} tuned for mobile frame-time stability.`,
+    description: `Production ${engine.label} implementation for ${mechanic.toLowerCase()} tuned for mobile frame-time stability.`,
   };
 }
 
@@ -220,7 +297,7 @@ function buildStoreZip(entries: Array<{ path: string; content: string }>): Uint8
     lv.setUint32(0, 0x04034b50, true);
     lv.setUint16(4, 20, true);
     lv.setUint16(6, 0, true);
-    lv.setUint16(8, 0, true); // STORE (uncompressed, works natively everywhere)
+    lv.setUint16(8, 0, true);
     lv.setUint32(14, crc, true);
     lv.setUint32(18, dataBytes.length, true);
     lv.setUint32(22, dataBytes.length, true);
@@ -254,8 +331,7 @@ function buildStoreZip(entries: Array<{ path: string; content: string }>): Uint8
   ev.setUint32(12, centralSize, true);
   ev.setUint32(16, offset, true);
 
-  const totalLen = offset + centralSize + eocd.length;
-  const out = new Uint8Array(totalLen);
+  const out = new Uint8Array(offset + centralSize + eocd.length);
   let pos = 0;
   for (const p of [...localParts, ...centralParts, eocd]) {
     out.set(p, pos);
@@ -264,13 +340,128 @@ function buildStoreZip(entries: Array<{ path: string; content: string }>): Uint8
   return out;
 }
 
-function scaffoldGodotFiles(name: string, prompt: string): Record<string, string> {
+function getGodotMobilePluginEntries(serverUrl: string, projectId: string) {
+  return [
+    {
+      path: 'addons/zyven_sync/plugin.cfg',
+      content: `[plugin]\n\nname="ZYVEN AI Sync (Godot 4.8 Mobile)"\ndescription="Pulls scenes, scripts, shaders, images, and 3D assets from ZYVEN AI Studio."\nauthor="ZYVEN AI Studio"\nversion="1.2.0"\nscript="zyven_sync.gd"\n`,
+    },
+    {
+      path: 'addons/zyven_sync/icon.svg',
+      content: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64"><rect width="64" height="64" rx="14" fill="#1F1E1C"/><path d="M18 22h28l-20 20h20" fill="none" stroke="#D97757" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+    },
+    {
+      path: 'addons/zyven_sync/zyven_sync.gd',
+      content: `@tool\nextends EditorPlugin\n\nvar dock: VBoxContainer\nvar url_edit: LineEdit\nvar code_edit: LineEdit\nvar status_label: Label\nvar server_url := "${serverUrl}"\nvar project_id := "${projectId}"\n\nfunc _enter_tree() -> void:\n\tdock = VBoxContainer.new()\n\tdock.name = "ZYVEN Sync"\n\tvar title := Label.new()\n\ttitle.text = "ZYVEN AI (Godot 4.8)"\n\tdock.add_child(title)\n\turl_edit = LineEdit.new()\n\turl_edit.text = server_url\n\turl_edit.placeholder_text = "http://127.0.0.1:3000"\n\tdock.add_child(url_edit)\n\tcode_edit = LineEdit.new()\n\tcode_edit.placeholder_text = "Pairing code (e.g. ZYV-48K)"\n\tdock.add_child(code_edit)\n\tstatus_label = Label.new()\n\tstatus_label.text = "Connect Termux URL + code to sync."\n\tdock.add_child(status_label)\n\tadd_control_to_dock(DOCK_SLOT_RIGHT_UL, dock)\n\nfunc _exit_tree() -> void:\n\tif dock:\n\t\tremove_control_from_docks(dock)\n\t\tdock.queue_free()\n`,
+    },
+  ];
+}
+
+function buildWorkspaceTree(files: Record<string, string>) {
+  const dirs = new Map<string, { name: string; path: string; type: 'directory'; children: unknown[] }>();
+  const root: Array<JsonObj> = [];
+  for (const [relPath, content] of Object.entries(files)) {
+    const parts = relPath.split('/');
+    let currentList = root;
+    let accum = '';
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i];
+      accum = accum ? `${accum}/${part}` : part;
+      if (i === parts.length - 1) {
+        currentList.push({
+          name: part,
+          path: relPath,
+          type: 'file',
+          size: content.length,
+          modifiedAt: nowIso(),
+        });
+      } else {
+        let dir = dirs.get(accum);
+        if (!dir) {
+          dir = { name: part, path: accum, type: 'directory', children: [] };
+          dirs.set(accum, dir);
+          currentList.push(dir as unknown as JsonObj);
+        }
+        currentList = dir.children as JsonObj[];
+      }
+    }
+  }
+  return root;
+}
+
+function buildOverviewPayload(store: LocalStore, requestedProjectId?: string | null) {
+  const active =
+    store.projects.find((p) => p.id === (requestedProjectId || store.activeProjectId)) ??
+    store.projects[0] ??
+    null;
+  const activeFiles = active ? store.files[active.id] ?? {} : {};
+  const totalBytes = Object.values(activeFiles).reduce((sum, c) => sum + c.length, 0);
+
   return {
-    'project.godot': `; Generated locally on Android by ZYVEN AI Studio\nconfig_version=5\n\n[application]\nconfig/name="${name}"\nrun/main_scene="res://scenes/Main.tscn"\nconfig/features=PackedStringArray("4.8", "Mobile")\n\n[rendering]\nrenderer/rendering_method="mobile"\n`,
-    'scenes/Main.tscn': `[gd_scene load_steps=2 format=3]\n\n[ext_resource type="Script" path="res://scripts/main.gd" id="1_main"]\n\n[node name="Main" type="Node3D"]\nscript = ExtResource("1_main")\n\n[node name="HUD" type="CanvasLayer" parent="."]\n`,
-    'scripts/main.gd': `extends Node3D\n# ${prompt.slice(0, 90)}\n\nfunc _ready() -> void:\n\tprint("ZYVEN Android-built Godot 4.8 project ready: ${name}")\n`,
-    'shaders/mobile_rim.gf': `// Godot 4.8 mobile fragment shader (.gf)\n// mediump precision tuned for Android GPUs\nshader_type spatial;\nrender_mode unshaded;\nuniform vec3 rim_color : source_color = vec3(0.85, 0.47, 0.34);\nvoid fragment() {\n\tfloat ndv = clamp(dot(NORMAL, VIEW), 0.0, 1.0);\n\tALBEDO = rim_color * pow(1.0 - ndv, 2.5);\n}\n`,
-    'architecture/REASONING_PLAN.md': `# Local Execution Plan — ${name}\n\n- Built completely on-device inside ZYVEN Android App.\n- Request: ${prompt}\n- Target: Godot 4.8 Mobile Renderer\n`,
+    settings: {
+      activeProjectId: active?.id ?? null,
+      permissionMode: store.permissionMode || 'AUTONOMOUS',
+      defaultProvider: store.defaultProvider || 'puter',
+      allowLoopbackMcp: true,
+      autoCheckpoint: true,
+    },
+    projects: store.projects,
+    activeProject: active,
+    tasks: [],
+    readyTaskCount: 0,
+    fileConflicts: [],
+    pendingApprovals: [],
+    providers: [
+      {
+        id: 'gemini',
+        label: 'Gemini Server AI',
+        available: false,
+        configured: false,
+        defaultModel: 'gemini-helium',
+        statusNote: 'Connect a local Termux/PC server for server-side Gemini calls.',
+      },
+      {
+        id: 'puter',
+        label: 'Puter.js Cloud AI',
+        available: true,
+        configured: true,
+        defaultModel: 'auto',
+        statusNote: 'Use popup sign-in or backup Auth Token login in Mobile & Sync.',
+      },
+      {
+        id: 'local-template',
+        label: 'On-Device Local Builder',
+        available: true,
+        configured: true,
+        defaultModel: 'offline-engine',
+        statusNote: 'Runs 100% locally on Android with zero website hosting.',
+      },
+    ],
+    mcpServers: [],
+    latestQa: null,
+    latestBuild: null,
+    checkpointsCount: 0,
+    assetCount: Object.keys(activeFiles).filter((p) => /^assets\//i.test(p)).length,
+    workspaceStats: {
+      fileCount: Object.keys(activeFiles).length,
+      totalBytes,
+    },
+    activity: [],
+    env: {
+      nodeVersion: 'Android WebView (Offline)',
+      platform: 'android',
+      arch: 'arm64',
+      hostname: 'localhost',
+      bindHost: '127.0.0.1',
+      port: 3000,
+      freeMemoryBytes: null,
+      totalMemoryBytes: null,
+      diskFreeBytes: null,
+      sqlitePath: 'localStorage',
+      workspaceRoot: 'on-device',
+      detectedEngines: ['godot4-mobile'],
+      warnings: [],
+    },
   };
 }
 
@@ -339,17 +530,18 @@ function runLocalChatTurn(body: JsonObj) {
   let project = store.projects.find((p) => p.id === projectId) ?? null;
   const changes: Array<{ kind: 'added' | 'modified' | 'removed'; filePath: string; detail: string }> = [];
   const artifacts: JsonObj[] = [];
-
   const lower = messageText.toLowerCase();
+
   if (!project || /\b(new game|make a|create a.*game|rpg|platformer|roguelike|godot)\b/.test(lower)) {
-    const cleanName = messageText
-      .replace(/^(make|create|build)\s+(me\s+)?(a|an)\s+/i, '')
-      .split(/\s+/)
-      .slice(0, 3)
-      .map((w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase())
-      .join(' ')
-      .replace(/[^a-zA-Z0-9 ]/g, '')
-      .trim() || 'Zyven Mobile Game';
+    const cleanName =
+      messageText
+        .replace(/^(make|create|build)\s+(me\s+)?(a|an)\s+/i, '')
+        .split(/\s+/)
+        .slice(0, 3)
+        .map((w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase())
+        .join(' ')
+        .replace(/[^a-zA-Z0-9 ]/g, '')
+        .trim() || 'Zyven Mobile Game';
     projectId = makeId('proj');
     const projFiles = scaffoldGodotFiles(cleanName, messageText);
     project = {
@@ -360,11 +552,11 @@ function runLocalChatTurn(body: JsonObj) {
       vision: messageText,
       engine: 'godot4',
       engineVersion: '4.8',
-      targetPlatform: 'android',
+      targetPlatform: 'android-mobile',
       genre: 'action',
       artDirection: 'stylized',
       cameraStyle: '3d-third-person',
-      performanceProfile: 'mobile',
+      performanceProfile: 'balanced',
       multiplayerEnabled: false,
       permissionMode: 'AUTONOMOUS',
       status: 'active',
@@ -475,7 +667,8 @@ function runLocalChatTurn(body: JsonObj) {
     id: makeId('msg'),
     threadId,
     role: 'assistant',
-    content: `Done **locally on your Android device** (no website hosting needed).\n\n` +
+    content:
+      `Done **locally on your Android device** (no website hosting needed).\n\n` +
       `I updated **${project.name}** with ${changes.length} file change(s) ready for Godot 4.8 Mobile.` +
       (auditFindings.length ? `\n\nAudit flagged **${auditFindings.length}** note(s) below.` : `\n\nAll scene & script checks passed cleanly.`),
     metadata: {
@@ -523,8 +716,7 @@ export function installAndroidLocalEngineIfNeeded(): void {
       return nativeFetch(input, init);
     }
 
-    // Allow optional proxy to user's local Termux / PC backend
-    const remoteBase = localStorage.getItem(REMOTE_SERVER_KEY)?.trim().replace(/\/+$/, '');
+    const remoteBase = getRemoteServerUrl();
     if (remoteBase) {
       return nativeFetch(`${remoteBase}${pathname}${urlObj.search}`, init);
     }
@@ -545,53 +737,73 @@ export function installAndroidLocalEngineIfNeeded(): void {
       return jsonRes({ ok: true, mode: 'android-standalone', hostingRequired: false });
     }
 
-    if (pathname === '/api/bootstrap' || pathname === '/api/projects') {
-      if (method === 'GET') {
-        const active = store.projects.find((p) => p.id === store.activeProjectId) ?? store.projects[0] ?? null;
-        if (pathname === '/api/projects') return jsonRes({ projects: store.projects });
-        return jsonRes({
-          projects: store.projects,
-          activeProject: active,
-          settings: { activeProjectId: active?.id ?? null, permissionMode: 'AUTONOMOUS', provider: 'android-local' },
-          agents: [],
-          providers: [],
-          tasks: [],
-          approvals: [],
-          mcpServers: [],
-          activity: [],
-          chatThreads: store.threads,
-          knowledge: store.knowledge,
-        });
-      }
+    if (pathname === '/api/overview' || pathname === '/api/bootstrap') {
+      return jsonRes(buildOverviewPayload(store, urlObj.searchParams.get('projectId')));
     }
 
+    if (pathname === '/api/settings' && method === 'PATCH') {
+      const patch = parseBody();
+      if (patch.activeProjectId !== undefined) store.activeProjectId = patch.activeProjectId as string | null;
+      if (typeof patch.permissionMode === 'string') store.permissionMode = patch.permissionMode;
+      if (typeof patch.defaultProvider === 'string') store.defaultProvider = patch.defaultProvider;
+      saveStore(store);
+      return jsonRes({ settings: buildOverviewPayload(store).settings });
+    }
+
+    if (pathname === '/api/projects' && method === 'POST') {
+      const b = parseBody();
+      const id = makeId('proj');
+      const name = String(b.name || 'New Game');
+      const files = scaffoldGodotFiles(name, String(b.vision || b.description || name));
+      const project: LocalProject = {
+        id,
+        name,
+        slug: name.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
+        description: String(b.description || ''),
+        vision: String(b.vision || ''),
+        engine: String(b.engine || 'godot4'),
+        engineVersion: '4.8',
+        targetPlatform: String(b.targetPlatform || 'android-mobile'),
+        genre: String(b.genre || 'action'),
+        artDirection: String(b.artDirection || 'warm-stylized'),
+        cameraStyle: String(b.cameraStyle || '3d-third-person'),
+        performanceProfile: String(b.performanceProfile || 'balanced'),
+        multiplayerEnabled: Boolean(b.multiplayerEnabled),
+        permissionMode: String(b.permissionMode || 'AUTONOMOUS'),
+        status: 'active',
+        createdAt: nowIso(),
+        updatedAt: nowIso(),
+      };
+      store.projects.unshift(project);
+      store.files[id] = files;
+      store.activeProjectId = id;
+      saveStore(store);
+      return jsonRes({ project, filesCreated: Object.keys(files).length });
+    }
+
+    // Chat threads & messages
     if (pathname === '/api/chat/threads' && method === 'GET') {
       return jsonRes({ threads: store.threads });
     }
-
     const threadMatch = pathname.match(/^\/api\/chat\/threads\/([^/]+)$/);
     if (threadMatch) {
       const tid = decodeURIComponent(threadMatch[1]);
-      if (method === 'GET') {
-        return jsonRes({ messages: store.messages[tid] ?? [] });
-      }
+      if (method === 'GET') return jsonRes({ threadId: tid, messages: store.messages[tid] ?? [] });
       if (method === 'DELETE') {
         store.threads = store.threads.filter((t) => t.id !== tid);
         delete store.messages[tid];
         saveStore(store);
-        return jsonRes({ ok: true });
+        return jsonRes({ deleted: true });
       }
     }
-
     if (pathname === '/api/chat/send' && method === 'POST') {
       return jsonRes(runLocalChatTurn(parseBody()));
     }
-
     if (pathname === '/api/chat/stream' && method === 'POST') {
       const result = runLocalChatTurn(parseBody());
       const enc = new TextEncoder();
       const stream = new ReadableStream({
-        async start(controller) {
+        start(controller) {
           const emit = (ev: string, data: unknown) => {
             controller.enqueue(enc.encode(`event: ${ev}\ndata: ${JSON.stringify(data)}\n\n`));
           };
@@ -607,13 +819,116 @@ export function installAndroidLocalEngineIfNeeded(): void {
       });
     }
 
-    if (pathname === '/api/mega/meta' || pathname === '/api/mega/search') {
+    // CLI / Termux / Godot 4.8 Mobile pairing routes
+    if (pathname === '/api/cli/tokens' && method === 'GET') {
+      return jsonRes({ tokens: store.cliTokens });
+    }
+    const tokenDel = pathname.match(/^\/api\/cli\/tokens\/([^/]+)$/);
+    if (tokenDel && method === 'DELETE') {
+      const tid = decodeURIComponent(tokenDel[1]);
+      store.cliTokens = store.cliTokens.filter((t) => t.id !== tid);
+      saveStore(store);
+      return jsonRes({ revoked: true });
+    }
+    if (pathname === '/api/cli/pair/codes' && method === 'GET') {
+      return jsonRes({ codes: store.pairingCodes });
+    }
+    if (pathname === '/api/cli/pair/code' && method === 'POST') {
+      const b = parseBody();
+      const code = makePairingCode();
+      const entry: LocalPairingCode = {
+        code,
+        label: String(b.label || 'Mobile Device'),
+        expiresAt: new Date(Date.now() + 15 * 60 * 1000).toISOString(),
+      };
+      store.pairingCodes.unshift(entry);
+      store.pairingCodes = store.pairingCodes.slice(0, 10);
+      saveStore(store);
+      return jsonRes({ ...entry, serverUrl: 'http://127.0.0.1:3000' });
+    }
+    if (pathname === '/api/godot/mobile-plugin.zip') {
+      const pid = urlObj.searchParams.get('projectId') || store.activeProjectId || '';
+      const zip = buildStoreZip(getGodotMobilePluginEntries('http://127.0.0.1:3000', pid));
+      return new Response(zip.buffer as ArrayBuffer, {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/zip',
+          'Content-Disposition': 'attachment; filename="zyven-godot-4.8-mobile-sync.zip"',
+        },
+      });
+    }
+    const installPluginMatch = pathname.match(/^\/api\/projects\/([^/]+)\/godot\/install-mobile-plugin$/);
+    if (installPluginMatch && method === 'POST') {
+      const pid = decodeURIComponent(installPluginMatch[1]);
+      const entries = getGodotMobilePluginEntries('http://127.0.0.1:3000', pid);
+      store.files[pid] = store.files[pid] ?? {};
+      entries.forEach((e) => {
+        store.files[pid][e.path] = e.content;
+      });
+      saveStore(store);
+      return jsonRes({ installed: entries.map((e) => e.path) });
+    }
+
+    // Workspace file operations
+    const wsTreeMatch = pathname.match(/^\/api\/projects\/([^/]+)\/workspace\/tree$/);
+    if (wsTreeMatch) {
+      const pid = decodeURIComponent(wsTreeMatch[1]);
+      const files = store.files[pid] ?? {};
+      return jsonRes({
+        tree: buildWorkspaceTree(files),
+        stats: {
+          fileCount: Object.keys(files).length,
+          totalBytes: Object.values(files).reduce((a, b) => a + b.length, 0),
+        },
+      });
+    }
+    const wsFileMatch = pathname.match(/^\/api\/projects\/([^/]+)\/workspace\/file$/);
+    if (wsFileMatch) {
+      const pid = decodeURIComponent(wsFileMatch[1]);
+      store.files[pid] = store.files[pid] ?? {};
+      if (method === 'GET') {
+        const fp = urlObj.searchParams.get('path') || '';
+        const content = store.files[pid][fp] ?? '';
+        return jsonRes({ path: fp, content, size: content.length, modifiedAt: nowIso() });
+      }
+      if (method === 'PUT' || method === 'POST') {
+        const b = parseBody();
+        const fp = String(b.path || '');
+        const content = String(b.content || '');
+        store.files[pid][fp] = content;
+        saveStore(store);
+        return jsonRes({ path: fp, size: content.length, diff: [], checkpointId: null });
+      }
+      if (method === 'DELETE') {
+        const fp = urlObj.searchParams.get('path') || '';
+        delete store.files[pid][fp];
+        saveStore(store);
+        return jsonRes({ deleted: fp, checkpointId: 'local' });
+      }
+    }
+    const wsGenericMatch = pathname.match(/^\/api\/projects\/([^/]+)\/(assets|checkpoints|qa|builds|memory|tasks)$/);
+    if (wsGenericMatch) {
+      const key = wsGenericMatch[2];
+      if (key === 'qa') return jsonRes({ runs: [] });
+      if (key === 'builds') return jsonRes({ builds: [] });
+      if (key === 'checkpoints') return jsonRes({ checkpoints: [] });
+      if (key === 'assets') return jsonRes({ assets: [] });
+      if (key === 'memory') return jsonRes({ memory: [] });
+      if (key === 'tasks') return jsonRes({ tasks: [], readyTaskCount: 0, fileConflicts: [] });
+    }
+    if (/\/workspace\/search$/.test(pathname)) return jsonRes({ matches: [] });
+    if (/\/workspace\/diff$/.test(pathname)) return jsonRes({ diff: [] });
+    if (/\/scene$/.test(pathname)) return jsonRes({ sceneFile: 'scenes/Main.tscn', nodes: [] });
+    if (/\/preview$/.test(pathname)) return jsonRes({ html: buildUiPreviewHtml('Preview'), warnings: [] });
+
+    // Catalogs & Research
+    if (pathname === '/api/mega/meta') {
+      return jsonRes({ total: 120000, engines: SKILL_ENGINES, domains: SKILL_DOMAINS });
+    }
+    if (pathname === '/api/mega/search') {
       const q = (urlObj.searchParams.get('q') || '').toLowerCase();
       const engineFilter = urlObj.searchParams.get('engine') || '';
       const limit = Math.min(60, Number(urlObj.searchParams.get('limit') || 24));
-      if (pathname === '/api/mega/meta') {
-        return jsonRes({ total: 120000, engines: SKILL_ENGINES, domains: SKILL_DOMAINS });
-      }
       const items = [];
       for (let id = 1; id <= 120000 && items.length < limit; id += q ? 7 : 1) {
         const s = decodeSkill(id);
@@ -621,54 +936,63 @@ export function installAndroidLocalEngineIfNeeded(): void {
         if (q && !`${s.title} ${s.domain} ${s.engineLabel}`.toLowerCase().includes(q)) continue;
         items.push(s);
       }
-      return jsonRes({ total: 120000, items });
+      return jsonRes({ total: 120000, matchedEstimate: q ? items.length * 140 : 120000, items });
     }
-
-    const exportMatch = pathname.match(/^\/api\/godot\/export\/([^/]+)$/);
-    if (exportMatch) {
-      const pid = decodeURIComponent(exportMatch[1]);
-      const files = store.files[pid] ?? scaffoldGodotFiles('ZyvenGame', 'Godot 4.8 Mobile');
-      const zipBytes = buildStoreZip(Object.entries(files).map(([path, content]) => ({ path, content })));
-      return new Response(zipBytes.buffer as ArrayBuffer, {
-        status: 200,
-        headers: {
-          'Content-Type': 'application/zip',
-          'Content-Disposition': `attachment; filename="${pid}.zip"`,
-        },
-      });
-    }
-
-    if (pathname === '/api/knowledge' && method === 'GET') {
+    if (pathname === '/api/research/knowledge' || pathname === '/api/knowledge') {
       return jsonRes({ items: store.knowledge });
     }
-
-    if (pathname === '/api/knowledge' && method === 'POST') {
+    if ((pathname === '/api/research/learn' || pathname === '/api/knowledge') && method === 'POST') {
       const b = parseBody();
       const item: LocalKnowledge = {
         id: makeId('kn'),
         topic: String(b.topic || 'Learned Pattern'),
         sourceExt: String(b.sourceExt || '.gf'),
-        summary: String(b.summary || ''),
+        summary: String(b.summary || 'Saved on Android device.'),
         createdAt: nowIso(),
       };
       store.knowledge.unshift(item);
       saveStore(store);
       return jsonRes({ item });
     }
+    if (pathname === '/api/mcp/servers') return jsonRes({ servers: [], audit: [] });
+    if (pathname === '/api/agents') return jsonRes({ agents: [] });
+    if (pathname === '/api/generators') return jsonRes({ generators: [] });
+    if (pathname === '/api/ui/palettes') {
+      return jsonRes({
+        palettes: [
+          { id: 'claude-warm', name: 'Warm Terracotta', bg: '#1F1E1C', surface: '#272522', accent: '#D97757', ink: '#F2EEE6' },
+          { id: 'solarpunk', name: 'Sunlit Sage', bg: '#141B17', surface: '#1E2A23', accent: '#6BA38A', ink: '#F1F5EE' },
+        ],
+      });
+    }
+    if (pathname === '/api/3d/presets') return jsonRes({ presets: [] });
+    if (pathname === '/api/godot/templates') return jsonRes({ templates: [] });
+    if (pathname === '/api/ai-capabilities') return jsonRes({ capabilities: [] });
+    if (pathname === '/api/asset-tools') return jsonRes({ tools: [] });
+
+    const exportMatch = pathname.match(/^\/api\/(?:godot\/export|projects\/([^/]+)\/export-zip)/);
+    if (exportMatch) {
+      const pid = decodeURIComponent(exportMatch[1] || pathname.split('/').pop() || '');
+      const files = store.files[pid] ?? scaffoldGodotFiles('ZyvenGame', 'Godot 4.8 Mobile');
+      const zipBytes = buildStoreZip(Object.entries(files).map(([path, content]) => ({ path, content })));
+      return new Response(zipBytes.buffer as ArrayBuffer, {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/zip',
+          'Content-Disposition': `attachment; filename="${pid || 'zyven-game'}.zip"`,
+        },
+      });
+    }
 
     if (pathname === '/api/image/generate' && method === 'POST') {
       const b = parseBody();
-      const svg = buildConceptSvg(String(b.prompt || 'Game Concept Art'));
-      return jsonRes({ svg, filePath: 'assets/concept_art.svg' });
+      return jsonRes({ svg: buildConceptSvg(String(b.prompt || 'Game Concept Art')), filePath: 'assets/concept_art.svg' });
     }
-
     if (pathname === '/api/ui/design' && method === 'POST') {
       const b = parseBody();
-      const html = buildUiPreviewHtml(String(b.title || b.prompt || 'Game HUD'));
-      return jsonRes({ html, filePath: 'ui/main_hud.html' });
+      return jsonRes({ html: buildUiPreviewHtml(String(b.title || b.prompt || 'Game HUD')), filePath: 'ui/main_hud.html' });
     }
 
-    // Safe empty fallback for optional server-only features (MCP / CLI tokens)
-    return jsonRes({ ok: true, mode: 'android-standalone', items: [], tokens: [], codes: [] });
+    return jsonRes({ ok: true, mode: 'android-standalone' });
   };
 }

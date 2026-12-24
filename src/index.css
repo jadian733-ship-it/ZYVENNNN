@@ -105,10 +105,32 @@
   animation-delay: 0.32s;
 }
 
+.view-enter {
+  animation: zyvenViewIn 0.16s cubic-bezier(0.22, 1, 0.36, 1) both;
+  will-change: transform, opacity;
+}
+
+@keyframes zyvenViewIn {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+button, a, [role="button"] {
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .animate-fade-up,
   .animate-pop-in,
-  .thinking-dot {
+  .thinking-dot,
+  .view-enter {
     animation: none;
   }
 }

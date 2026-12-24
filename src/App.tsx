@@ -30,8 +30,10 @@ import { MegaSkillsView } from './components/MegaSkillsView.tsx';
 import { Model3dStudioView } from './components/Model3dStudioView.tsx';
 import { QualitySystemView } from './components/QualitySystemView.tsx';
 import { StudiosView } from './components/StudiosView.tsx';
+import { ViewErrorBoundary } from './components/ViewErrorBoundary.tsx';
 import { WorkspaceView } from './components/WorkspaceView.tsx';
 import { api, type ChatMessageItem, type ChatThreadItem, type OverviewPayload } from './lib/api.ts';
+import { checkGitHubForUpdates, loadGitHubConfig } from './lib/githubSync.ts';
 
 type NavKey =
   | 'chat'
@@ -77,6 +79,7 @@ export default function App() {
   const [threads, setThreads] = useState<ChatThreadItem[]>([]);
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
   const [chatMessages, setChatMessages] = useState<ChatMessageItem[]>([]);
+  const [updateAvailable, setUpdateAvailable] = useState(false);
 
   const loadOverview = useCallback(async (projectId?: string) => {
     try {
@@ -93,7 +96,7 @@ export default function App() {
   const loadThreads = useCallback(async () => {
     try {
       const res = await api.getChatThreads();
-      setThreads(res.threads);
+      setThreads(Array.isArray(res.threads) ? res.threads : []);
     } catch {
       // Non-fatal
     }
@@ -102,6 +105,10 @@ export default function App() {
   useEffect(() => {
     void loadOverview();
     void loadThreads();
+    const cfg = loadGitHubConfig();
+    if (cfg.autoCheck && cfg.repo) {
+      void checkGitHubForUpdates(cfg).then((s) => setUpdateAvailable(s.updateAvailable));
+    }
   }, [loadOverview, loadThreads]);
 
   const handleNewChat = () => {
@@ -239,14 +246,17 @@ export default function App() {
                   setNav(item.key);
                   setMobileMenuOpen(false);
                 }}
-                className={`w-full min-h-[36px] px-2.5 rounded-xl text-[13px] flex items-center gap-2.5 transition-colors whitespace-nowrap ${
+                className={`w-full min-h-[36px] px-2.5 rounded-xl text-[13px] flex items-center gap-2.5 transition-all duration-150 active:scale-[0.98] whitespace-nowrap ${
                   active
                     ? 'bg-[#2E2C28] text-[#F2EEE6] font-medium'
                     : 'text-[#ABA396] hover:text-[#F2EEE6] hover:bg-[#F2EEE6]/[0.04]'
                 } ${sidebarCollapsed && !isMobile ? 'justify-center px-0' : ''}`}
               >
                 <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-[#D97757]' : ''}`} />
-                {(!sidebarCollapsed || isMobile) && <span className="truncate">{item.label}</span>}
+                {(!sidebarCollapsed || isMobile) && <span className="truncate flex-1 text-left">{item.label}</span>}
+                {item.key === 'connect' && updateAvailable && (
+                  <span className="w-2 h-2 rounded-full bg-[#D97757] shrink-0" title="GitHub update available" />
+                )}
               </button>
             );
           })}
@@ -352,96 +362,122 @@ export default function App() {
             </div>
           )}
 
-          {overview && nav === 'chat' && (
-            <ChatHomeView
-              threadId={activeThreadId}
-              messages={chatMessages}
-              activeProject={activeProject}
-              onThreadUpdated={(tid, pid, nextMsgs) => {
-                setActiveThreadId(tid);
-                setChatMessages(nextMsgs);
-                void loadThreads();
-                if (pid) void loadOverview(pid);
-                else void loadOverview();
-              }}
-              onOpenView={(v) => setNav(v as NavKey)}
-            />
-          )}
+          <ViewErrorBoundary viewKey={nav} onResetToChat={() => setNav('chat')}>
+            <div key={nav} className="view-enter">
+              {overview && nav === 'chat' && (
+                <ChatHomeView
+                  threadId={activeThreadId}
+                  messages={chatMessages}
+                  activeProject={activeProject}
+                  onThreadUpdated={(tid, pid, nextMsgs) => {
+                    setActiveThreadId(tid);
+                    setChatMessages(nextMsgs);
+                    void loadThreads();
+                    if (pid) void loadOverview(pid);
+                    else void loadOverview();
+                  }}
+                  onOpenView={(v) => setNav(v as NavKey)}
+                />
+              )}
 
-          {overview && nav === 'mega' && (
-            <MegaSkillsView activeProject={activeProject} onRefreshOverview={() => void loadOverview(activeProject?.id)} />
-          )}
+              {overview && nav === 'mega' && (
+                <MegaSkillsView activeProject={activeProject} onRefreshOverview={() => void loadOverview(activeProject?.id)} />
+              )}
 
-          {overview && nav === 'studio3d' && (
-            <Model3dStudioView activeProject={activeProject} onRefreshOverview={() => void loadOverview(activeProject?.id)} />
-          )}
+              {overview && nav === 'studio3d' && (
+                <Model3dStudioView activeProject={activeProject} onRefreshOverview={() => void loadOverview(activeProject?.id)} />
+              )}
 
-          {overview && nav === 'imagestudio' && (
-            <ImageUiStudioView activeProject={activeProject} onRefreshOverview={() => void loadOverview(activeProject?.id)} />
-          )}
+              {overview && nav === 'imagestudio' && (
+                <ImageUiStudioView activeProject={activeProject} onRefreshOverview={() => void loadOverview(activeProject?.id)} />
+              )}
 
-          {overview && nav === 'arsenal' && (
-            <AiArsenalView
-              activeProject={activeProject}
-              onProjectCreated={async (id) => {
-                await loadOverview(id);
-              }}
-              onRefreshOverview={() => void loadOverview(activeProject?.id)}
-            />
-          )}
+              {overview && nav === 'arsenal' && (
+                <AiArsenalView
+                  activeProject={activeProject}
+                  onProjectCreated={async (id) => {
+                    await loadOverview(id);
+                  }}
+                  onRefreshOverview={() => void loadOverview(activeProject?.id)}
+                />
+              )}
 
-          {overview && nav === 'connect' && (
-            <ConnectTermuxView
-              activeProjectId={activeProject?.id}
-              onRefreshOverview={() => void loadOverview(activeProject?.id)}
-            />
-          )}
+              {overview && nav === 'connect' && (
+                <ConnectTermuxView
+                  activeProjectId={activeProject?.id}
+                  onRefreshOverview={() => void loadOverview(activeProject?.id)}
+                  onUpdateStatus={setUpdateAvailable}
+                />
+              )}
 
-          {overview && nav === 'overview' && (
-            <ControlCenterView
-              overview={overview}
-              onSelectProject={(id) => void handleSelectProject(id)}
-              onCreateProject={handleCreateProject}
-              onNavigate={(t) => setNav(t as NavKey)}
-              onQuickQa={handleQuickQa}
-              showNewModal={showNewModal}
-              setShowNewModal={setShowNewModal}
-            />
-          )}
+              {overview && nav === 'overview' && (
+                <ControlCenterView
+                  overview={overview}
+                  onSelectProject={(id) => void handleSelectProject(id)}
+                  onCreateProject={handleCreateProject}
+                  onNavigate={(t) => setNav(t as NavKey)}
+                  onQuickQa={handleQuickQa}
+                  showNewModal={showNewModal}
+                  setShowNewModal={setShowNewModal}
+                />
+              )}
 
-          {overview && nav === 'workspace' && activeProject && (
-            <WorkspaceView project={activeProject} onRefreshOverview={() => void loadOverview(activeProject.id)} />
-          )}
+              {overview && (nav === 'workspace' || nav === 'agents' || nav === 'studios') && !activeProject && (
+                <div className="max-w-md mx-auto my-12 bg-[#272522] border border-[#F2EEE6]/[0.08] rounded-2xl p-6 text-center space-y-4">
+                  <div className="w-10 h-10 rounded-2xl bg-[#D97757]/15 text-[#E59275] flex items-center justify-center mx-auto">
+                    <Sparkles className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h2 className="font-editorial text-xl text-[#F2EEE6]">No active project yet</h2>
+                    <p className="text-xs text-[#ABA396] mt-1">
+                      Send one message in Chat Studio and ZYVEN will automatically create a Godot 4.8 project for you.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setNav('chat')}
+                    className="min-h-[40px] px-5 rounded-xl bg-[#D97757] hover:bg-[#C46345] active:scale-[0.98] text-[#1F1E1C] text-xs font-semibold transition"
+                  >
+                    Open Chat Studio
+                  </button>
+                </div>
+              )}
 
-          {overview && nav === 'agents' && activeProject && (
-            <AgentsView
-              project={activeProject}
-              settings={overview.settings}
-              pendingApprovals={overview.pendingApprovals}
-              onChangeMode={(mode) => handleUpdateSettings({ permissionMode: mode })}
-              onRefreshOverview={() => void loadOverview(activeProject.id)}
-            />
-          )}
+              {overview && nav === 'workspace' && activeProject && (
+                <WorkspaceView project={activeProject} onRefreshOverview={() => void loadOverview(activeProject.id)} />
+              )}
 
-          {overview && nav === 'studios' && activeProject && (
-            <StudiosView project={activeProject} onRefreshOverview={() => void loadOverview(activeProject.id)} />
-          )}
+              {overview && nav === 'agents' && activeProject && (
+                <AgentsView
+                  project={activeProject}
+                  settings={overview.settings}
+                  pendingApprovals={overview.pendingApprovals}
+                  onChangeMode={(mode) => handleUpdateSettings({ permissionMode: mode })}
+                  onRefreshOverview={() => void loadOverview(activeProject.id)}
+                />
+              )}
 
-          {overview && nav === 'mcp' && (
-            <McpHubView activeProject={activeProject} onRefreshOverview={() => void loadOverview(activeProject?.id)} />
-          )}
+              {overview && nav === 'studios' && activeProject && (
+                <StudiosView project={activeProject} onRefreshOverview={() => void loadOverview(activeProject.id)} />
+              )}
 
-          {overview && nav === 'quality' && (
-            <QualitySystemView
-              project={activeProject}
-              providers={overview.providers}
-              env={overview.env}
-              settings={overview.settings}
-              onUpdateSettings={handleUpdateSettings}
-              onRefreshOverview={() => void loadOverview(activeProject?.id)}
-              onNavigate={(target) => setNav(target as NavKey)}
-            />
-          )}
+              {overview && nav === 'mcp' && (
+                <McpHubView activeProject={activeProject} onRefreshOverview={() => void loadOverview(activeProject?.id)} />
+              )}
+
+              {overview && nav === 'quality' && (
+                <QualitySystemView
+                  project={activeProject}
+                  providers={overview.providers}
+                  env={overview.env}
+                  settings={overview.settings}
+                  onUpdateSettings={handleUpdateSettings}
+                  onRefreshOverview={() => void loadOverview(activeProject?.id)}
+                  onNavigate={(target) => setNav(target as NavKey)}
+                />
+              )}
+            </div>
+          </ViewErrorBoundary>
         </main>
       </div>
 

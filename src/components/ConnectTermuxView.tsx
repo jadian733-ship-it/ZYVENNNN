@@ -4,23 +4,45 @@ import {
   Cloud,
   Copy,
   Download,
+  ExternalLink,
+  GitBranch,
   KeyRound,
   LogIn,
   LogOut,
+  RefreshCw,
+  Server,
   Smartphone,
   Terminal,
   Trash2,
+  Wifi,
 } from 'lucide-react';
 import type { CliTokenRecord } from '../../shared/types.ts';
+import { getRemoteServerUrl, setRemoteServerUrl, shouldUseStandaloneAndroidEngine } from '../lib/androidLocalEngine.ts';
 import { api } from '../lib/api.ts';
-import { getPuterState, signInPuter, signOutPuter, type PuterBridgeState } from '../lib/puter.ts';
+import {
+  checkGitHubForUpdates,
+  getLastGitHubStatus,
+  loadGitHubConfig,
+  markShaSynced,
+  saveGitHubConfig,
+  type GitHubUpdateStatus,
+} from '../lib/githubSync.ts';
+import {
+  getPuterState,
+  getSavedPuterToken,
+  signInPuter,
+  signInPuterWithToken,
+  signOutPuter,
+  type PuterBridgeState,
+} from '../lib/puter.ts';
 
 interface Props {
   activeProjectId?: string | null;
   onRefreshOverview: () => void;
+  onUpdateStatus?: (available: boolean) => void;
 }
 
-export function ConnectTermuxView({ activeProjectId, onRefreshOverview }: Props) {
+export function ConnectTermuxView({ activeProjectId, onRefreshOverview, onUpdateStatus }: Props) {
   const [tokens, setTokens] = useState<CliTokenRecord[]>([]);
   const [codes, setCodes] = useState<Array<{ code: string; label: string; expiresAt: string }>>([]);
   const [freshCode, setFreshCode] = useState<{ code: string; serverUrl: string } | null>(null);
@@ -30,16 +52,38 @@ export function ConnectTermuxView({ activeProjectId, onRefreshOverview }: Props)
   const [pluginNotice, setPluginNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const [puter, setPuter] = useState<PuterBridgeState>({ sdkLoaded: false, signedIn: false, username: null });
-  const [puterBusy, setPuterBusy] = useState(false);
+  // Server connection switcher (essential for Android APK -> Termux / PC bridge)
+  const isStandalone = shouldUseStandaloneAndroidEngine();
+  const [serverInput, setServerInput] = useState(() => getRemoteServerUrl() || '');
+  const [serverStatus, setServerStatus] = useState<string | null>(null);
+  const [testingServer, setTestingServer] = useState(false);
 
-  const origin = typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:3000';
+  // Puter auth + backup token login
+  const [puter, setPuter] = useState<PuterBridgeState>({ sdkLoaded: false, signedIn: false, username: null, authMethod: null });
+  const [puterToken, setPuterToken] = useState(() => getSavedPuterToken());
+  const [puterBusy, setPuterBusy] = useState(false);
+  const [puterNotice, setPuterNotice] = useState<string | null>(null);
+
+  // GitHub Auto-Update & Repo Sync
+  const initialGh = loadGitHubConfig();
+  const [ghRepo, setGhRepo] = useState(initialGh.repo);
+  const [ghBranch, setGhBranch] = useState(initialGh.branch);
+  const [ghToken, setGhToken] = useState(initialGh.token);
+  const [ghAuto, setGhAuto] = useState(initialGh.autoCheck);
+  const [ghBusy, setGhBusy] = useState(false);
+  const [ghStatus, setGhStatus] = useState<GitHubUpdateStatus | null>(() => getLastGitHubStatus());
+
+  const activeServerUrl =
+    getRemoteServerUrl() ||
+    (typeof window !== 'undefined' && window.location.protocol.startsWith('http')
+      ? window.location.origin
+      : 'http://127.0.0.1:3000');
 
   const loadAll = async () => {
     try {
       const [tRes, cRes] = await Promise.all([api.listCliTokens(), api.listPairingCodes()]);
-      setTokens(tRes.tokens);
-      setCodes(cRes.codes);
+      setTokens(Array.isArray(tRes.tokens) ? tRes.tokens : []);
+      setCodes(Array.isArray(cRes.codes) ? cRes.codes : []);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not load paired devices.');
     }
@@ -49,7 +93,7 @@ export function ConnectTermuxView({ activeProjectId, onRefreshOverview }: Props)
     void loadAll();
     const timer = window.setTimeout(() => {
       void getPuterState().then(setPuter);
-    }, 150);
+    }, 100);
     return () => window.clearTimeout(timer);
   }, []);
 
@@ -57,9 +101,37 @@ export function ConnectTermuxView({ activeProjectId, onRefreshOverview }: Props)
     try {
       await navigator.clipboard.writeText(value);
       setCopiedKey(key);
-      window.setTimeout(() => setCopiedKey(null), 1800);
+      window.setTimeout(() => setCopiedKey(null), 1600);
     } catch {
       setError('Clipboard unavailable — please copy manually.');
+    }
+  };
+
+  const handleTestServer = async () => {
+    const target = serverInput.trim().replace(/\/+$/, '');
+    if (!target) {
+      setRemoteServerUrl('');
+      setServerStatus('Switched to On-Device Offline Mode.');
+      onRefreshOverview();
+      return;
+    }
+    setTestingServer(true);
+    setServerStatus(null);
+    setError(null);
+    try {
+      const res = await fetch(`${target}/api/health`, { method: 'GET' });
+      if (!res.ok) throw new Error(`Server returned HTTP ${res.status}`);
+      setRemoteServerUrl(target);
+      setServerStatus(`Connected to ${target}. All Termux & Godot routes now point to your server.`);
+      await loadAll();
+      onRefreshOverview();
+    } catch (err) {
+      setError(
+        `Could not reach ${target}. Make sure ZYVEN is running in Termux/PC on the same Wi-Fi (and use http://127.0.0.1:3000 if Termux is on this phone).`
+      );
+      if (err instanceof Error) setServerStatus(`Check failed: ${err.message}`);
+    } finally {
+      setTestingServer(false);
     }
   };
 
@@ -68,7 +140,7 @@ export function ConnectTermuxView({ activeProjectId, onRefreshOverview }: Props)
     setError(null);
     try {
       const res = await api.createPairingCode(label.trim() || 'Mobile Device');
-      setFreshCode({ code: res.code, serverUrl: res.serverUrl || origin });
+      setFreshCode({ code: res.code, serverUrl: res.serverUrl || activeServerUrl });
       await loadAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to create pairing code.');
@@ -80,6 +152,7 @@ export function ConnectTermuxView({ activeProjectId, onRefreshOverview }: Props)
   const handleInstallPlugin = async () => {
     if (!activeProjectId) return;
     setPluginNotice(null);
+    setError(null);
     try {
       const res = await api.installGodotMobilePlugin(activeProjectId);
       setPluginNotice(`Installed ${res.installed.length} Godot 4.8 Mobile Sync files into your active project!`);
@@ -97,24 +170,66 @@ export function ConnectTermuxView({ activeProjectId, onRefreshOverview }: Props)
 
   const handlePuterSignIn = async () => {
     setPuterBusy(true);
+    setError(null);
+    setPuterNotice(null);
     try {
-      setPuter(await signInPuter());
+      const next = await signInPuter();
+      setPuter(next);
+      setPuterNotice(`Signed in as ${next.username}.`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Puter sign-in failed.');
+      setError(err instanceof Error ? err.message : 'Puter popup failed — try the backup Auth Token login below.');
     } finally {
       setPuterBusy(false);
     }
   };
 
-  const installCmd = `curl -fsSL "${freshCode?.serverUrl || origin}/api/cli/install.sh" | sh`;
-  const pairCmd = `zyven pair-code ${freshCode?.serverUrl || origin} ${freshCode?.code || 'ZYV-48K'}`;
+  const handlePuterTokenLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPuterBusy(true);
+    setError(null);
+    setPuterNotice(null);
+    try {
+      const next = await signInPuterWithToken(puterToken);
+      setPuter(next);
+      setPuterNotice(`Connected via backup Auth Token as ${next.username}.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Invalid Puter token.');
+    } finally {
+      setPuterBusy(false);
+    }
+  };
+
+  const handleCheckGitHub = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    const cfg = { repo: ghRepo, branch: ghBranch || 'main', token: ghToken, autoCheck: ghAuto };
+    saveGitHubConfig(cfg);
+    setGhBusy(true);
+    setError(null);
+    try {
+      const status = await checkGitHubForUpdates(cfg);
+      setGhStatus(status);
+      onUpdateStatus?.(status.updateAvailable);
+    } finally {
+      setGhBusy(false);
+    }
+  };
+
+  const handleMarkSynced = () => {
+    if (!ghStatus?.latestSha) return;
+    markShaSynced(ghStatus.latestSha);
+    setGhStatus((prev) => (prev ? { ...prev, syncedSha: prev.latestSha, updateAvailable: false } : prev));
+    onUpdateStatus?.(false);
+  };
+
+  const installCmd = `curl -fsSL "${freshCode?.serverUrl || activeServerUrl}/api/cli/install.sh" | sh`;
+  const pairCmd = `zyven pair-code ${freshCode?.serverUrl || activeServerUrl} ${freshCode?.code || 'ZYV-48K'}`;
 
   return (
-    <div className="space-y-6 animate-fade-up max-w-4xl">
+    <div className="space-y-5 max-w-4xl">
       <div>
-        <h1 className="font-editorial text-2xl font-normal text-[#F2EEE6]">Godot 4.8 Mobile &amp; Termux Bridge</h1>
+        <h1 className="font-editorial text-2xl font-normal text-[#F2EEE6]">Mobile, Sync &amp; Updates</h1>
         <p className="text-sm text-[#ABA396] mt-1">
-          One short 6-character code connects both Godot 4.8 on Android and Termux CLI to ZYVEN Studio.
+          Connect Godot 4.8 &amp; Termux, sign into Puter with popup or backup token, and keep your app synced with GitHub.
         </p>
       </div>
 
@@ -129,6 +244,183 @@ export function ConnectTermuxView({ activeProjectId, onRefreshOverview }: Props)
         </div>
       )}
 
+      {/* GitHub Repo Auto-Update & Sync */}
+      <div className="bg-[#272522] border border-[#F2EEE6]/[0.08] rounded-2xl p-5 space-y-4">
+        <div className="flex items-start justify-between gap-3 flex-wrap">
+          <div className="flex items-center gap-2.5">
+            <div className="w-8 h-8 rounded-xl bg-[#D97757]/15 text-[#E59275] flex items-center justify-center shrink-0">
+              <GitBranch className="w-4 h-4" />
+            </div>
+            <div>
+              <h2 className="text-sm font-semibold text-[#F2EEE6]">GitHub Repo Sync &amp; Auto-Update</h2>
+              <p className="text-xs text-[#ABA396]">
+                Detects file changes on your repo, checks Actions APK status, and links directly to the latest build.
+              </p>
+            </div>
+          </div>
+          {ghStatus?.updateAvailable && (
+            <span className="px-2.5 py-1 rounded-full bg-[#D97757]/20 border border-[#D97757]/40 text-[#F0B099] text-[11px] font-semibold">
+              Update Available
+            </span>
+          )}
+        </div>
+
+        <form onSubmit={(e) => void handleCheckGitHub(e)} className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+          <input
+            type="text"
+            value={ghRepo}
+            onChange={(e) => setGhRepo(e.target.value)}
+            placeholder="owner/repo (e.g. you/zyven)"
+            className="sm:col-span-2 min-h-[40px] px-3.5 bg-[#1F1E1C] border border-[#F2EEE6]/[0.08] rounded-xl text-sm text-[#F2EEE6]"
+          />
+          <input
+            type="text"
+            value={ghBranch}
+            onChange={(e) => setGhBranch(e.target.value)}
+            placeholder="Branch (main)"
+            className="min-h-[40px] px-3.5 bg-[#1F1E1C] border border-[#F2EEE6]/[0.08] rounded-xl text-sm text-[#F2EEE6]"
+          />
+          <input
+            type="password"
+            value={ghToken}
+            onChange={(e) => setGhToken(e.target.value)}
+            placeholder="Optional GitHub token (for private repos)"
+            className="sm:col-span-2 min-h-[40px] px-3.5 bg-[#1F1E1C] border border-[#F2EEE6]/[0.08] rounded-xl text-sm text-[#F2EEE6]"
+          />
+          <button
+            type="submit"
+            disabled={ghBusy}
+            className="min-h-[40px] px-4 rounded-xl bg-[#D97757] hover:bg-[#C46345] active:scale-[0.98] disabled:opacity-40 text-[#1F1E1C] text-xs font-semibold flex items-center justify-center gap-1.5 transition"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${ghBusy ? 'animate-spin' : ''}`} />
+            <span>{ghBusy ? 'Checking...' : 'Check & Sync Repo'}</span>
+          </button>
+        </form>
+
+        <label className="inline-flex items-center gap-2 text-xs text-[#ABA396] cursor-pointer select-none">
+          <input
+            type="checkbox"
+            checked={ghAuto}
+            onChange={(e) => {
+              const checked = e.target.checked;
+              setGhAuto(checked);
+              saveGitHubConfig({ repo: ghRepo, branch: ghBranch || 'main', token: ghToken, autoCheck: checked });
+            }}
+            className="accent-[#D97757]"
+          />
+          <span>Auto-check GitHub for changes when app opens</span>
+        </label>
+
+        {ghStatus && (
+          <div className="bg-[#171614] border border-[#F2EEE6]/[0.07] rounded-2xl p-4 space-y-2.5 text-xs">
+            {ghStatus.error ? (
+              <div className="text-[#EBA3A3]">{ghStatus.error}</div>
+            ) : (
+              <>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <span className="font-semibold text-[#F2EEE6]">
+                      {ghStatus.updateAvailable ? 'New repo changes found' : 'App is synced with repo'}
+                    </span>
+                    <span className="font-mono text-[#7D766B] ml-2">
+                      {ghStatus.latestSha?.slice(0, 7)}
+                    </span>
+                  </div>
+                  {ghStatus.latestRunStatus && (
+                    <span className="text-[11px] text-[#ABA396]">
+                      APK Build: <strong className="text-[#F2EEE6]">{ghStatus.latestRunConclusion || ghStatus.latestRunStatus}</strong>
+                    </span>
+                  )}
+                </div>
+                {ghStatus.latestMessage && (
+                  <p className="text-[#ABA396]">{ghStatus.latestMessage}</p>
+                )}
+                {ghStatus.changedFiles.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5 pt-0.5">
+                    {ghStatus.changedFiles.slice(0, 8).map((fp) => (
+                      <span key={fp} className="font-mono text-[10px] px-2 py-0.5 rounded-md bg-[#272522] text-[#E6A28A] border border-[#F2EEE6]/[0.06]">
+                        {fp}
+                      </span>
+                    ))}
+                  </div>
+                )}
+                <div className="flex flex-wrap gap-2 pt-1">
+                  {ghStatus.releaseApkUrl && (
+                    <a
+                      href={ghStatus.releaseApkUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="min-h-[34px] px-3.5 rounded-xl bg-[#6BA38A] hover:bg-[#5B9279] text-[#171614] text-xs font-semibold flex items-center gap-1.5"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>Download Latest APK {ghStatus.releaseVersion ? `(${ghStatus.releaseVersion})` : ''}</span>
+                    </a>
+                  )}
+                  <a
+                    href={ghStatus.actionsUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="min-h-[34px] px-3.5 rounded-xl bg-[#272522] hover:bg-[#2E2C28] border border-[#F2EEE6]/[0.08] text-[#F2EEE6] text-xs font-medium flex items-center gap-1.5"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>Open Actions Builds</span>
+                  </a>
+                  {ghStatus.updateAvailable && ghStatus.latestSha && (
+                    <button
+                      type="button"
+                      onClick={handleMarkSynced}
+                      className="min-h-[34px] px-3.5 rounded-xl bg-[#1F1E1C] hover:bg-[#2E2C28] border border-[#F2EEE6]/[0.08] text-[#9FD5BA] text-xs font-medium"
+                    >
+                      Mark Synced
+                    </button>
+                  )}
+                </div>
+              </>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Android APK -> Termux / PC Server URL Switcher */}
+      <div className="bg-[#272522] border border-[#F2EEE6]/[0.08] rounded-2xl p-5 space-y-3.5">
+        <div className="flex items-center gap-2.5">
+          <div className="w-8 h-8 rounded-xl bg-[#6BA38A]/15 text-[#86C5A7] flex items-center justify-center shrink-0">
+            <Server className="w-4 h-4" />
+          </div>
+          <div>
+            <h2 className="text-sm font-semibold text-[#F2EEE6]">
+              Termux / Local Server Bridge {isStandalone ? '(Standalone App Mode)' : ''}
+            </h2>
+            <p className="text-xs text-[#ABA396]">
+              Leave blank to run 100% offline on-device, or enter your Termux URL (<code className="text-[#E6A28A]">http://127.0.0.1:3000</code>) to sync live.
+            </p>
+          </div>
+        </div>
+        <div className="flex flex-col sm:flex-row gap-2.5">
+          <input
+            type="url"
+            value={serverInput}
+            onChange={(e) => setServerInput(e.target.value)}
+            placeholder="http://127.0.0.1:3000 (leave blank for offline mode)"
+            className="flex-1 min-h-[40px] px-3.5 bg-[#1F1E1C] border border-[#F2EEE6]/[0.08] rounded-xl text-sm text-[#F2EEE6]"
+          />
+          <button
+            type="button"
+            disabled={testingServer}
+            onClick={() => void handleTestServer()}
+            className="min-h-[40px] px-4 rounded-xl bg-[#6BA38A] hover:bg-[#5B9279] active:scale-[0.98] text-[#171614] text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition"
+          >
+            <Wifi className="w-3.5 h-3.5" />
+            <span>{testingServer ? 'Testing...' : serverInput.trim() ? 'Test & Connect' : 'Use Offline Mode'}</span>
+          </button>
+        </div>
+        {serverStatus && (
+          <div className="text-xs text-[#9FD5BA] bg-[#6BA38A]/10 border border-[#6BA38A]/25 rounded-xl px-3 py-2">
+            {serverStatus}
+          </div>
+        )}
+      </div>
+
       {/* Step 1: Easy 6-Character Pairing Code */}
       <div className="bg-[#272522] border border-[#F2EEE6]/[0.08] rounded-2xl p-5 space-y-4">
         <div className="flex items-center gap-2.5">
@@ -136,8 +428,8 @@ export function ConnectTermuxView({ activeProjectId, onRefreshOverview }: Props)
             <KeyRound className="w-4 h-4" />
           </div>
           <div>
-            <h2 className="text-sm font-semibold text-[#F2EEE6]">Step 1 · Generate Easy 6-Char Pairing Code</h2>
-            <p className="text-xs text-[#ABA396]">No long tokens to type on mobile keyboards. Expires in 15 minutes.</p>
+            <h2 className="text-sm font-semibold text-[#F2EEE6]">Generate 6-Char Mobile Pairing Code</h2>
+            <p className="text-xs text-[#ABA396]">Connects both Godot 4.8 on Android and Termux CLI cleanly. Expires in 15 minutes.</p>
           </div>
         </div>
 
@@ -153,7 +445,7 @@ export function ConnectTermuxView({ activeProjectId, onRefreshOverview }: Props)
             type="button"
             disabled={busy}
             onClick={() => void handleGenerateCode()}
-            className="min-h-[40px] px-5 rounded-xl bg-[#D97757] hover:bg-[#C46345] disabled:opacity-40 text-[#1F1E1C] text-xs font-semibold whitespace-nowrap"
+            className="min-h-[40px] px-5 rounded-xl bg-[#D97757] hover:bg-[#C46345] active:scale-[0.98] disabled:opacity-40 text-[#1F1E1C] text-xs font-semibold whitespace-nowrap transition"
           >
             {busy ? 'Creating...' : 'Create Pairing Code'}
           </button>
@@ -170,7 +462,7 @@ export function ConnectTermuxView({ activeProjectId, onRefreshOverview }: Props)
             <button
               type="button"
               onClick={() => void copyText('code', freshCode.code)}
-              className="min-h-[36px] px-3.5 rounded-xl bg-[#272522] hover:bg-[#2E2C28] text-[#F2EEE6] text-xs font-medium flex items-center gap-1.5"
+              className="min-h-[36px] px-3.5 rounded-xl bg-[#272522] hover:bg-[#2E2C28] active:scale-[0.98] text-[#F2EEE6] text-xs font-medium flex items-center gap-1.5"
             >
               {copiedKey === 'code' ? <Check className="w-3.5 h-3.5 text-[#6BA38A]" /> : <Copy className="w-3.5 h-3.5" />}
               <span>{copiedKey === 'code' ? 'Copied' : 'Copy Code'}</span>
@@ -189,9 +481,8 @@ export function ConnectTermuxView({ activeProjectId, onRefreshOverview }: Props)
         )}
       </div>
 
-      {/* Step 2: Godot 4.8 Mobile Sync Plugin + Easy Termux side-by-side */}
+      {/* Godot 4.8 Mobile Sync Plugin + Termux One-Line Setup */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-        {/* Godot 4.8 Android */}
         <div className="bg-[#272522] border border-[#F2EEE6]/[0.08] rounded-2xl p-5 space-y-3.5">
           <div className="flex items-center gap-2.5">
             <div className="w-8 h-8 rounded-xl bg-[#6BA38A]/15 text-[#86C5A7] flex items-center justify-center">
@@ -204,16 +495,16 @@ export function ConnectTermuxView({ activeProjectId, onRefreshOverview }: Props)
           </div>
 
           <ol className="text-xs text-[#ABA396] space-y-1.5 list-decimal list-inside leading-relaxed">
-            <li>Download the addon ZIP below (already bundled in new AI-created projects).</li>
+            <li>Download the addon ZIP below.</li>
             <li>Extract <code className="text-[#E6A28A]">addons/zyven_sync</code> into your Godot 4.8 project folder.</li>
             <li>Enable <strong className="text-[#F2EEE6]">ZYVEN AI Sync</strong> in Project Settings → Plugins.</li>
-            <li>Paste your URL + 6-char code and tap <strong className="text-[#F2EEE6]">Pair → Pull AI Files</strong>.</li>
+            <li>Paste your Termux URL + 6-char code and tap <strong className="text-[#F2EEE6]">Pair</strong>.</li>
           </ol>
 
           <div className="flex flex-wrap gap-2 pt-1">
             <a
               href={`/api/godot/mobile-plugin.zip${activeProjectId ? `?projectId=${encodeURIComponent(activeProjectId)}` : ''}`}
-              className="min-h-[36px] px-3.5 rounded-xl bg-[#6BA38A] hover:bg-[#5B9279] text-[#171614] text-xs font-semibold flex items-center gap-1.5"
+              className="min-h-[36px] px-3.5 rounded-xl bg-[#6BA38A] hover:bg-[#5B9279] active:scale-[0.98] text-[#171614] text-xs font-semibold flex items-center gap-1.5 transition"
             >
               <Download className="w-3.5 h-3.5" />
               <span>Download Plugin .ZIP</span>
@@ -222,7 +513,7 @@ export function ConnectTermuxView({ activeProjectId, onRefreshOverview }: Props)
               <button
                 type="button"
                 onClick={() => void handleInstallPlugin()}
-                className="min-h-[36px] px-3.5 rounded-xl bg-[#1F1E1C] hover:bg-[#2E2C28] border border-[#F2EEE6]/[0.08] text-[#F2EEE6] text-xs font-medium"
+                className="min-h-[36px] px-3.5 rounded-xl bg-[#1F1E1C] hover:bg-[#2E2C28] active:scale-[0.98] border border-[#F2EEE6]/[0.08] text-[#F2EEE6] text-xs font-medium transition"
               >
                 Add to Active Project
               </button>
@@ -230,7 +521,6 @@ export function ConnectTermuxView({ activeProjectId, onRefreshOverview }: Props)
           </div>
         </div>
 
-        {/* Termux One-Line Setup */}
         <div className="bg-[#272522] border border-[#F2EEE6]/[0.08] rounded-2xl p-5 space-y-3.5">
           <div className="flex items-center gap-2.5">
             <div className="w-8 h-8 rounded-xl bg-[#D97757]/15 text-[#E59275] flex items-center justify-center">
@@ -238,7 +528,7 @@ export function ConnectTermuxView({ activeProjectId, onRefreshOverview }: Props)
             </div>
             <div>
               <h2 className="text-sm font-semibold text-[#F2EEE6]">One-Line Termux Setup</h2>
-              <p className="text-xs text-[#ABA396]">Zero dependencies — installs the <code className="text-[#E6A28A]">zyven</code> CLI in seconds.</p>
+              <p className="text-xs text-[#ABA396]">Installs the zero-dependency <code className="text-[#E6A28A]">zyven</code> CLI in Termux.</p>
             </div>
           </div>
 
@@ -262,7 +552,7 @@ export function ConnectTermuxView({ activeProjectId, onRefreshOverview }: Props)
         </div>
       </div>
 
-      {/* Paired Devices & Puter.js Account */}
+      {/* Paired Devices & Puter.js (Popup + Backup Token Login) */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
         <div className="bg-[#272522] border border-[#F2EEE6]/[0.08] rounded-2xl p-5 space-y-3">
           <h2 className="text-sm font-semibold text-[#F2EEE6]">Paired Devices ({tokens.length})</h2>
@@ -285,37 +575,77 @@ export function ConnectTermuxView({ activeProjectId, onRefreshOverview }: Props)
           )}
         </div>
 
-        <div className="bg-[#272522] border border-[#F2EEE6]/[0.08] rounded-2xl p-5 space-y-3">
-          <div className="flex items-center gap-2">
-            <Cloud className="w-4 h-4 text-[#D97757]" />
-            <h2 className="text-sm font-semibold text-[#F2EEE6]">Puter.js Cloud AI</h2>
+        <div className="bg-[#272522] border border-[#F2EEE6]/[0.08] rounded-2xl p-5 space-y-3.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Cloud className="w-4 h-4 text-[#D97757]" />
+              <h2 className="text-sm font-semibold text-[#F2EEE6]">Puter.js Cloud AI</h2>
+            </div>
+            {puter.signedIn && (
+              <span className="text-[10px] uppercase tracking-wider px-2 py-0.5 rounded-full bg-[#6BA38A]/15 text-[#9FD5BA]">
+                {puter.authMethod === 'token' ? 'Token' : 'Connected'}
+              </span>
+            )}
           </div>
+
           <p className="text-xs text-[#ABA396]">
-            {puter.signedIn ? `Signed in as ${puter.username}.` : 'Connect your free Puter account for extra browser-side AI models.'}
+            {puter.signedIn
+              ? `Signed in as ${puter.username}.`
+              : 'Use popup sign-in, or paste a backup Puter Auth Token if popups are blocked on Android.'}
           </p>
+
+          {puterNotice && (
+            <div className="text-xs text-[#9FD5BA] bg-[#6BA38A]/10 border border-[#6BA38A]/25 rounded-xl px-3 py-2">
+              {puterNotice}
+            </div>
+          )}
+
           {puter.signedIn ? (
             <button
               type="button"
               onClick={() => {
                 signOutPuter();
-                setPuter((p) => ({ ...p, signedIn: false, username: null }));
+                setPuterToken('');
+                setPuterNotice(null);
+                setPuter((p) => ({ ...p, signedIn: false, username: null, authMethod: null }));
               }}
-              className="min-h-[36px] px-3.5 rounded-xl bg-[#1F1E1C] border border-[#F2EEE6]/[0.08] text-xs text-[#F2EEE6] flex items-center gap-1.5"
+              className="min-h-[36px] px-3.5 rounded-xl bg-[#1F1E1C] hover:bg-[#2E2C28] active:scale-[0.98] border border-[#F2EEE6]/[0.08] text-xs text-[#F2EEE6] flex items-center gap-1.5"
             >
               <LogOut className="w-3.5 h-3.5" />
-              <span>Sign out Puter</span>
+              <span>Sign out / Clear Token</span>
             </button>
           ) : (
             <button
               type="button"
               disabled={puterBusy}
               onClick={() => void handlePuterSignIn()}
-              className="min-h-[36px] px-3.5 rounded-xl bg-[#D97757] hover:bg-[#C46345] text-[#1F1E1C] text-xs font-semibold flex items-center gap-1.5"
+              className="min-h-[36px] px-3.5 rounded-xl bg-[#D97757] hover:bg-[#C46345] active:scale-[0.98] text-[#1F1E1C] text-xs font-semibold flex items-center gap-1.5 transition"
             >
               <LogIn className="w-3.5 h-3.5" />
-              <span>{puterBusy ? 'Connecting...' : 'Sign in with Puter'}</span>
+              <span>{puterBusy ? 'Connecting...' : 'Sign in with Puter Popup'}</span>
             </button>
           )}
+
+          {/* Backup Auth Token Login */}
+          <form onSubmit={(e) => void handlePuterTokenLogin(e)} className="pt-2 border-t border-[#F2EEE6]/[0.06] space-y-2">
+            <label className="block text-[11px] font-medium text-[#ABA396]">Backup Login · Puter Auth Token</label>
+            <div className="flex gap-2">
+              <input
+                type="password"
+                value={puterToken}
+                onChange={(e) => setPuterToken(e.target.value)}
+                placeholder="Paste Puter auth token..."
+                className="flex-1 min-h-[38px] px-3 bg-[#1F1E1C] border border-[#F2EEE6]/[0.08] rounded-xl text-xs text-[#F2EEE6]"
+              />
+              <button
+                type="submit"
+                disabled={puterBusy || puterToken.trim().length < 12}
+                className="min-h-[38px] px-3.5 rounded-xl bg-[#2E2C28] hover:bg-[#3A3732] active:scale-[0.98] disabled:opacity-40 text-[#F2EEE6] text-xs font-medium whitespace-nowrap transition"
+              >
+                Use Token
+              </button>
+            </div>
+          </form>
         </div>
       </div>
     </div>

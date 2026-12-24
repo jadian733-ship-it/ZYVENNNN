@@ -1,8 +1,11 @@
 /**
- * Browser-side Puter.js adapter.
- * Keeps Puter cleanly decoupled from ZYVEN's server orchestration.
- * Never fabricates responses or balances when Puter is offline or signed out.
+ * Browser-side Puter.js adapter with backup Auth Token login.
+ * Works both via standard Puter popup sign-in AND via a pasted Puter auth token
+ * (ideal inside Android WebView / iframes where popup login is blocked).
  */
+
+const PUTER_TOKEN_KEY = 'zyven_puter_auth_token_v1';
+const PUTER_USER_KEY = 'zyven_puter_user_v1';
 
 interface PuterUser {
   username?: string;
@@ -16,11 +19,13 @@ interface PuterChatResponse {
 }
 
 interface PuterGlobal {
+  setAuthToken?: (token: string) => void;
   auth?: {
     isSignedIn?: () => boolean;
     signIn?: () => Promise<unknown>;
     signOut?: () => void;
     getUser?: () => Promise<PuterUser>;
+    setToken?: (token: string) => void;
   };
   ai?: {
     chat?: (prompt: string, options?: { model?: string; stream?: boolean }) => Promise<PuterChatResponse | string>;
@@ -34,44 +39,153 @@ function getPuter(): PuterGlobal | null {
   return w.puter ?? null;
 }
 
+function applyTokenToSdk(token: string): void {
+  const puter = getPuter();
+  if (!puter || !token) return;
+  try {
+    puter.setAuthToken?.(token);
+  } catch {
+    // Ignore SDK signature differences
+  }
+  try {
+    puter.auth?.setToken?.(token);
+  } catch {
+    // Ignore
+  }
+  // Standard Puter.js localStorage token key fallback
+  try {
+    localStorage.setItem('puter.auth.token', token);
+  } catch {
+    // Ignore
+  }
+}
+
 export interface PuterBridgeState {
   sdkLoaded: boolean;
   signedIn: boolean;
   username: string | null;
+  authMethod?: 'popup' | 'token' | null;
+}
+
+export function getSavedPuterToken(): string {
+  try {
+    return localStorage.getItem(PUTER_TOKEN_KEY) || '';
+  } catch {
+    return '';
+  }
 }
 
 export async function getPuterState(): Promise<PuterBridgeState> {
   const puter = getPuter();
+  const savedToken = getSavedPuterToken();
+  const savedUser = typeof window !== 'undefined' ? localStorage.getItem(PUTER_USER_KEY) : null;
+
+  if (savedToken) {
+    applyTokenToSdk(savedToken);
+  }
+
   if (!puter?.auth || !puter?.ai) {
-    return { sdkLoaded: false, signedIn: false, username: null };
+    if (savedToken) {
+      return {
+        sdkLoaded: false,
+        signedIn: true,
+        username: savedUser || 'Puter Token User',
+        authMethod: 'token',
+      };
+    }
+    return { sdkLoaded: false, signedIn: false, username: null, authMethod: null };
   }
+
   const signedIn = Boolean(puter.auth.isSignedIn?.());
-  if (!signedIn) {
-    return { sdkLoaded: true, signedIn: false, username: null };
+  if (signedIn) {
+    try {
+      const user = await puter.auth.getUser?.();
+      const label = user?.username ?? user?.email ?? savedUser ?? 'Puter User';
+      return {
+        sdkLoaded: true,
+        signedIn: true,
+        username: label,
+        authMethod: savedToken ? 'token' : 'popup',
+      };
+    } catch {
+      return {
+        sdkLoaded: true,
+        signedIn: true,
+        username: savedUser || 'Puter User',
+        authMethod: savedToken ? 'token' : 'popup',
+      };
+    }
   }
-  try {
-    const user = await puter.auth.getUser?.();
-    return { sdkLoaded: true, signedIn: true, username: user?.username ?? user?.email ?? 'Puter User' };
-  } catch {
-    return { sdkLoaded: true, signedIn: true, username: 'Puter User' };
+
+  if (savedToken) {
+    return {
+      sdkLoaded: true,
+      signedIn: true,
+      username: savedUser || 'Puter Token User',
+      authMethod: 'token',
+    };
   }
+
+  return { sdkLoaded: true, signedIn: false, username: null, authMethod: null };
 }
 
 export async function signInPuter(): Promise<PuterBridgeState> {
   const puter = getPuter();
   if (!puter?.auth?.signIn) {
-    throw new Error('Puter.js SDK is not loaded in this browser (blocked or offline).');
+    throw new Error('Puter.js SDK popup is unavailable here. Use the backup Auth Token login below.');
   }
   await puter.auth.signIn();
+  return getPuterState();
+}
+
+export async function signInPuterWithToken(rawToken: string): Promise<PuterBridgeState> {
+  const token = rawToken.trim();
+  if (token.length < 12) {
+    throw new Error('Please paste a valid Puter auth token (at least 12 characters).');
+  }
+
+  // Verify token directly against Puter whoami endpoint when reachable
+  let verifiedName = 'Puter Token User';
+  try {
+    const resp = await fetch('https://api.puter.com/whoami', {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (resp.status === 401 || resp.status === 403) {
+      throw new Error('Puter rejected that auth token (401/403). Generate a fresh token and try again.');
+    }
+    if (resp.ok) {
+      const data = (await resp.json()) as { username?: string; email?: string };
+      verifiedName = data.username ?? data.email ?? verifiedName;
+    }
+  } catch (err) {
+    if (err instanceof Error && /rejected that auth token/i.test(err.message)) {
+      throw err;
+    }
+    // Network/CORS blocked — still store token locally for SDK use
+  }
+
+  localStorage.setItem(PUTER_TOKEN_KEY, token);
+  localStorage.setItem(PUTER_USER_KEY, verifiedName);
+  applyTokenToSdk(token);
   return getPuterState();
 }
 
 export function signOutPuter(): void {
   const puter = getPuter();
   puter?.auth?.signOut?.();
+  try {
+    localStorage.removeItem(PUTER_TOKEN_KEY);
+    localStorage.removeItem(PUTER_USER_KEY);
+    localStorage.removeItem('puter.auth.token');
+  } catch {
+    // Ignore
+  }
 }
 
 export async function puterChat(prompt: string, model?: string): Promise<string> {
+  const savedToken = getSavedPuterToken();
+  if (savedToken) applyTokenToSdk(savedToken);
+
   const puter = getPuter();
   if (!puter?.ai?.chat) {
     throw new Error('Puter.js AI is unavailable in this browser.');
