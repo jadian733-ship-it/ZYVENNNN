@@ -493,7 +493,28 @@ export const api = {
   deleteChatThread: (threadId: string) =>
     request<{ deleted: boolean }>(`/api/chat/threads/${encodeURIComponent(threadId)}`, { method: 'DELETE' }),
 
-  sendChatMessage: (payload: { threadId?: string; projectId?: string | null; message: string }) =>
+  uploadProjectFiles: (
+    projectId: string,
+    files: Array<{ name: string; contentBase64: string; targetFolder?: string }>
+  ) =>
+    request<{
+      projectId: string;
+      savedCount: number;
+      saved: Array<{ path: string; kind: string; size: number; fromZip?: string; preview?: string }>;
+      skipped: Array<{ path: string; reason: string }>;
+      summary: string;
+    }>(`/api/projects/${encodeURIComponent(projectId)}/upload`, {
+      method: 'POST',
+      body: JSON.stringify({ files }),
+    }),
+
+  sendChatMessage: (payload: {
+    threadId?: string;
+    projectId?: string | null;
+    message: string;
+    reasoningEffort?: ReasoningEffort;
+    attachments?: ChatAttachmentItem[];
+  }) =>
     request<{
       threadId: string;
       project: ProjectRecord | null;
@@ -709,6 +730,14 @@ export interface AuditFinding {
   suggestion: string;
 }
 
+export interface ChatAttachmentItem {
+  name: string;
+  path: string;
+  kind: string;
+  size?: number;
+  preview?: string;
+}
+
 export interface ChatMessageItem {
   id: string;
   threadId: string;
@@ -719,6 +748,7 @@ export interface ChatMessageItem {
     reasoningEffort?: ReasoningEffort;
     thinkingTrace?: ThinkingTraceBlock[];
     auditFindings?: AuditFinding[];
+    attachments?: ChatAttachmentItem[];
     projectId?: string | null;
     projectName?: string | null;
     createdProject?: boolean;

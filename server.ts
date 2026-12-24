@@ -78,10 +78,18 @@ import {
   type GodotTemplateId,
 } from './backend/godotGenerator.ts';
 import {
+  GODOT_MOBILE_PLUGIN_FILES,
   buildGodotMobilePluginZip,
   buildTermuxInstallScript,
   installGodotMobilePluginIntoProject,
 } from './backend/godotMobileBridge.ts';
+import {
+  base64ToBytes,
+  classifyAssetKind,
+  extractZipBytes,
+  isTextFilePath,
+  sanitizeArchivePath,
+} from './shared/zipExtract.ts';
 import { runAutonomousChatTurn } from './backend/chatOrchestrator.ts';
 import { generateProceduralImageAsset, type ImageArtStyle } from './backend/imageGenerator.ts';
 import { executeMegaCapability, getMegaCatalogMeta, searchMegaCapabilities } from './backend/megaCapabilities.ts';
@@ -122,6 +130,7 @@ import {
   readWorkspaceFile,
   restoreProjectCheckpoint,
   searchWorkspace,
+  writeWorkspaceBinaryFile,
   writeWorkspaceFile,
 } from './backend/workspace.ts';
 import type { TaskRecord, ToolPermissionPolicy } from './shared/types.ts';
@@ -1309,6 +1318,47 @@ async function createApp(): Promise<express.Express> {
     res.json({ updatedCount, checkpointId: cp.id });
   }));
 
+  // Direct project pull/push routes matching the Godot 4.8 Mobile Sync plugin
+  app.get('/api/cli/projects/:id/pull', requireCliAuth, asyncRoute((req, res) => {
+    const device = (req as Request & { cliDevice: NonNullable<ReturnType<typeof verifyCliToken>> }).cliDevice;
+    touchCliTokenDevice(device.id);
+    const project = getProject(String(req.params.id));
+    if (!project) return sendError(res, 404, 'Project not found.', 'NOT_FOUND');
+    const files = collectTextFiles(project.id).map((f) => ({ path: f.relPath, content: f.content }));
+    res.json({ project: { id: project.id, name: project.name, engine: project.engine }, files });
+  }));
+
+  app.post('/api/cli/projects/:id/push', requireCliAuth, asyncRoute((req, res) => {
+    const device = (req as Request & { cliDevice: NonNullable<ReturnType<typeof verifyCliToken>> }).cliDevice;
+    touchCliTokenDevice(device.id);
+    const project = getProject(String(req.params.id));
+    if (!project) return sendError(res, 404, 'Project not found.', 'NOT_FOUND');
+    const schema = z.object({
+      files: z
+        .array(
+          z.object({
+            path: z.string().min(1).max(240),
+            content: z.string().max(524288),
+          })
+        )
+        .max(200),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) return sendError(res, 400, parsed.error.issues[0].message);
+    const cp = createProjectCheckpoint(
+      project.id,
+      `Before Godot push (${device.label})`,
+      'Automatic safety checkpoint before mobile plugin push',
+      'godot-mobile'
+    );
+    let updatedCount = 0;
+    for (const file of parsed.data.files) {
+      writeWorkspaceFile(project.id, file.path, file.content, { agentId: 'godot-mobile', createCheckpoint: false });
+      updatedCount += 1;
+    }
+    res.json({ updatedCount, checkpointId: cp.id });
+  }));
+
   app.post('/api/cli/qa/:id', requireCliAuth, asyncRoute((req, res) => {
     const device = (req as Request & { cliDevice: NonNullable<ReturnType<typeof verifyCliToken>> }).cliDevice;
     touchCliTokenDevice(device.id);
@@ -1602,14 +1652,27 @@ async function createApp(): Promise<express.Express> {
     res.json({ deleted: deleteChatThread(id) });
   });
 
+  const chatPayloadSchema = z.object({
+    threadId: z.string().min(1).max(80).optional(),
+    projectId: z.string().min(1).max(80).nullable().optional(),
+    message: z.string().min(1).max(12000),
+    reasoningEffort: z.enum(['fast', 'balanced', 'deep', 'max']).optional(),
+    attachments: z
+      .array(
+        z.object({
+          name: z.string().max(180),
+          path: z.string().max(260),
+          kind: z.string().max(40),
+          size: z.number().nonnegative().optional(),
+          preview: z.string().max(4000).optional(),
+        })
+      )
+      .max(60)
+      .optional(),
+  });
+
   app.post('/api/chat/send', asyncRoute(async (req, res) => {
-    const schema = z.object({
-      threadId: z.string().min(1).max(80).optional(),
-      projectId: z.string().min(1).max(80).nullable().optional(),
-      message: z.string().min(1).max(2000),
-      reasoningEffort: z.enum(['fast', 'balanced', 'deep', 'max']).optional(),
-    });
-    const parsed = schema.safeParse(req.body ?? {});
+    const parsed = chatPayloadSchema.safeParse(req.body ?? {});
     if (!parsed.success) return sendError(res, 400, parsed.error.issues[0].message);
 
     const out = await runAutonomousChatTurn({
@@ -1617,6 +1680,7 @@ async function createApp(): Promise<express.Express> {
       projectId: parsed.data.projectId ?? null,
       message: parsed.data.message,
       reasoningEffort: parsed.data.reasoningEffort,
+      attachments: parsed.data.attachments,
       serverUrl: getServerUrl(req),
     });
     res.json(out);
@@ -1624,13 +1688,7 @@ async function createApp(): Promise<express.Express> {
 
   // Real-time SSE chat stream ("Reading files...", "Editing scenes/Main.tscn...", color-coded changes)
   app.post('/api/chat/stream', async (req, res) => {
-    const schema = z.object({
-      threadId: z.string().min(1).max(80).optional(),
-      projectId: z.string().min(1).max(80).nullable().optional(),
-      message: z.string().min(1).max(2000),
-      reasoningEffort: z.enum(['fast', 'balanced', 'deep', 'max']).optional(),
-    });
-    const parsed = schema.safeParse(req.body ?? {});
+    const parsed = chatPayloadSchema.safeParse(req.body ?? {});
     if (!parsed.success) {
       res.status(400).json({ error: { message: parsed.error.issues[0].message } });
       return;
@@ -1651,6 +1709,7 @@ async function createApp(): Promise<express.Express> {
         projectId: parsed.data.projectId ?? null,
         message: parsed.data.message,
         reasoningEffort: parsed.data.reasoningEffort,
+        attachments: parsed.data.attachments,
         serverUrl: getServerUrl(req),
         onProgress: (ev) => writeEv('progress', ev),
       });
@@ -1661,6 +1720,118 @@ async function createApp(): Promise<express.Express> {
       res.end();
     }
   });
+
+  // Upload files, assets, or ZIP archives (auto-extracts ZIPs safely with zip-slip protection)
+  app.post('/api/projects/:id/upload', express.json({ limit: '24mb' }), asyncRoute(async (req, res) => {
+    const project = getProject(String(req.params.id));
+    if (!project) return sendError(res, 404, 'Project not found.', 'NOT_FOUND');
+
+    const schema = z.object({
+      files: z
+        .array(
+          z.object({
+            name: z.string().min(1).max(240),
+            contentBase64: z.string().min(1).max(20_000_000),
+            targetFolder: z.string().max(120).optional(),
+          })
+        )
+        .min(1)
+        .max(25),
+    });
+    const parsed = schema.safeParse(req.body ?? {});
+    if (!parsed.success) return sendError(res, 400, parsed.error.issues[0].message);
+
+    const saved: Array<{ path: string; kind: string; size: number; fromZip?: string; preview?: string }> = [];
+    const skipped: Array<{ path: string; reason: string }> = [];
+    const decoder = new TextDecoder('utf-8');
+
+    for (const file of parsed.data.files) {
+      const bytes = base64ToBytes(file.contentBase64);
+      const isZip = /\.zip$/i.test(file.name);
+
+      if (isZip) {
+        const extracted = await extractZipBytes(bytes);
+        skipped.push(...extracted.skipped);
+        for (const entry of extracted.entries) {
+          if (entry.isText) {
+            const text = decoder.decode(entry.data);
+            writeWorkspaceFile(project.id, entry.path, text, { agentId: 'user-upload', createCheckpoint: false });
+            saved.push({
+              path: entry.path,
+              kind: entry.kind,
+              size: entry.size,
+              fromZip: file.name,
+              preview: text.slice(0, 1200),
+            });
+          } else {
+            writeWorkspaceBinaryFile(project.id, entry.path, entry.data, { agentId: 'user-upload' });
+            saved.push({ path: entry.path, kind: entry.kind, size: entry.size, fromZip: file.name });
+          }
+        }
+      } else {
+        const cleanName = sanitizeArchivePath(file.name.replace(/^.*[\\/]/, '')) || 'uploaded_file.bin';
+        const kind = classifyAssetKind(cleanName);
+        const defaultFolder =
+          file.targetFolder?.replace(/^\/+|\/+$/g, '') ||
+          (kind === 'image'
+            ? 'assets/images'
+            : kind === 'model3d'
+            ? 'assets/models'
+            : kind === 'audio'
+            ? 'assets/audio'
+            : kind === 'shader'
+            ? 'shaders'
+            : kind === 'scene'
+            ? 'scenes'
+            : kind === 'script'
+            ? 'scripts'
+            : 'assets/uploads');
+        const destPath = sanitizeArchivePath(`${defaultFolder}/${cleanName}`) || `assets/uploads/${cleanName}`;
+        if (isTextFilePath(destPath)) {
+          const text = decoder.decode(bytes);
+          writeWorkspaceFile(project.id, destPath, text, { agentId: 'user-upload', createCheckpoint: false });
+          saved.push({ path: destPath, kind, size: bytes.byteLength, preview: text.slice(0, 1200) });
+        } else {
+          writeWorkspaceBinaryFile(project.id, destPath, bytes, { agentId: 'user-upload' });
+          saved.push({ path: destPath, kind, size: bytes.byteLength });
+        }
+      }
+    }
+
+    // Register uploaded items into game manifest so AI and Godot can immediately reference them
+    const manifestPath = 'assets/game_manifest.json';
+    let manifest: { project: string; assets: Array<{ kind: string; path: string; name: string; addedAt: string }> } = {
+      project: project.name,
+      assets: [],
+    };
+    try {
+      manifest = JSON.parse(readWorkspaceFile(project.id, manifestPath).content);
+    } catch {
+      manifest = { project: project.name, assets: [] };
+    }
+    for (const s of saved) {
+      if (!manifest.assets.some((a) => a.path === s.path)) {
+        manifest.assets.push({
+          kind: s.kind,
+          path: s.path,
+          name: s.path.split('/').pop() || s.path,
+          addedAt: new Date().toISOString(),
+        });
+      }
+    }
+    writeWorkspaceFile(project.id, manifestPath, JSON.stringify(manifest, null, 2), {
+      agentId: 'asset-manager',
+      createCheckpoint: false,
+    });
+
+    res.json({
+      projectId: project.id,
+      savedCount: saved.length,
+      saved,
+      skipped,
+      summary: `Uploaded & indexed ${saved.length} file(s)${skipped.length ? ` (${skipped.length} skipped)` : ''} into ${project.name}.`,
+    });
+  }));
 
   // UI Design Studio
   app.get('/api/ui/palettes', (_req, res) => {
@@ -1777,6 +1948,14 @@ async function createApp(): Promise<express.Express> {
     res.setHeader('Content-Type', 'application/zip');
     res.setHeader('Content-Disposition', 'attachment; filename="zyven_sync_godot_4_8_mobile.zip"');
     res.send(zip);
+  });
+
+  app.get('/api/godot/plugin-script', (req, res) => {
+    const projectId = typeof req.query.projectId === 'string' ? req.query.projectId : '';
+    const files = GODOT_MOBILE_PLUGIN_FILES(getServerUrl(req), projectId);
+    const script = files.find((f) => f.path.endsWith('zyven_sync.gd'))?.content ?? '';
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.send(script);
   });
 
   app.post('/api/projects/:id/godot/install-mobile-plugin', (req, res) => {

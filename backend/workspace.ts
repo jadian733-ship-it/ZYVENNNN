@@ -136,6 +136,29 @@ export function writeWorkspaceFile(
   };
 }
 
+export function writeWorkspaceBinaryFile(
+  projectId: string,
+  relPath: string,
+  data: Uint8Array,
+  opts?: { agentId?: string }
+): { path: string; size: number } {
+  const base = getProjectDir(projectId);
+  const abs = resolveSafeWorkspacePath(base, relPath);
+  const normalizedRel = toRelativeWorkspacePath(base, abs);
+  fs.mkdirSync(path.dirname(abs), { recursive: true });
+  fs.writeFileSync(abs, data);
+  const stat = fs.statSync(abs);
+  logActivity({
+    projectId,
+    agentId: opts?.agentId ?? 'user',
+    category: 'workspace',
+    level: 'info',
+    message: `Uploaded binary asset ${normalizedRel} (${stat.size} bytes)`,
+    metadata: { path: normalizedRel },
+  });
+  return { path: normalizedRel, size: stat.size };
+}
+
 export function createWorkspaceFolder(projectId: string, relPath: string): { path: string } {
   const base = getProjectDir(projectId);
   const abs = resolveSafeWorkspacePath(base, relPath);

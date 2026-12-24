@@ -267,4 +267,29 @@ test('deepReasoning maps effort levels, scales thinking traces, and audits works
   }
 });
 
+test('shared zipExtract extracts valid entries, blocks zip-slip paths, and classifies assets', async () => {
+  const { extractZipBytes, sanitizeArchivePath, classifyAssetKind, isTextFilePath } = await import('../shared/zipExtract.ts');
+  const { buildZipBuffer } = await import('./godotGenerator.ts');
 
+  const zipBuf = buildZipBuffer([
+    { path: 'scripts/hero.gd', content: 'extends CharacterBody3D\nconst SPEED := 6.0\n' },
+    { path: 'shaders/rim.gf', content: 'shader_type spatial;\n' },
+    { path: '../escape.gd', content: 'bad' },
+    { path: '__MACOSX/._junk', content: 'ignore' },
+  ]);
+
+  const result = await extractZipBytes(new Uint8Array(zipBuf));
+  assert.deepEqual(
+    result.entries.map((e) => e.path),
+    ['scripts/hero.gd', 'shaders/rim.gf']
+  );
+  assert.equal(result.skipped.some((s) => s.path === '../escape.gd'), true);
+  assert.equal(sanitizeArchivePath('../secret.txt'), null);
+  assert.equal(sanitizeArchivePath('/etc/passwd'), null);
+  assert.equal(sanitizeArchivePath('./scripts\\main.gd'), 'scripts/main.gd');
+  assert.equal(classifyAssetKind('scripts/hero.gd'), 'script');
+  assert.equal(classifyAssetKind('shaders/rim.gf'), 'shader');
+  assert.equal(classifyAssetKind('assets/hero.glb'), 'model3d');
+  assert.equal(isTextFilePath('scripts/hero.gd'), true);
+  assert.equal(isTextFilePath('assets/hero.glb'), false);
+});

@@ -10,6 +10,13 @@
  */
 
 import { getPuterState, puterChat } from './puter.ts';
+import {
+  base64ToBytes,
+  classifyAssetKind,
+  extractZipBytes,
+  isTextFilePath,
+  sanitizeArchivePath,
+} from '../../shared/zipExtract.ts';
 
 type JsonObj = Record<string, unknown>;
 
@@ -656,42 +663,88 @@ async function runLocalChatTurn(body: JsonObj) {
     });
   }
 
-  // Call REAL online Puter AI when the user is signed in (popup or backup Auth Token!)
+  const attachments = Array.isArray(body.attachments)
+    ? (body.attachments as Array<{ name: string; path: string; kind: string; size?: number; preview?: string }>)
+    : [];
+
+  // Call REAL online Puter AI when signed in, WITH FULL 20-message memory + uploaded file contents!
   let aiReplyText: string | null = null;
   let aiProviderLabel = 'On-Device Local';
   try {
     const puterState = await getPuterState();
     if (puterState.signedIn && puterState.sdkLoaded) {
+      const priorMsgs = (store.messages[threadId] ?? []).slice(-20);
+      const historyBlock = priorMsgs
+        .map((m) => `${m.role === 'user' ? 'User' : 'ZYVEN'}: ${m.content.slice(0, 900)}`)
+        .join('\n\n');
+
+      const uploadedBlock = attachments
+        .slice(0, 8)
+        .map((a) => {
+          const text = a.preview || projFiles[a.path];
+          return text
+            ? `### ${a.path} (${a.kind})\n${text.slice(0, 1200)}`
+            : `### ${a.path} (${a.kind}, ${a.size ?? 0} bytes)`;
+        })
+        .join('\n\n');
+
       const systemCtx = [
-        `You are ZYVEN AI Studio, an expert Godot 4.8 mobile game-development studio.`,
+        `You are ZYVEN AI Studio, an autonomous Godot 4.8 mobile game-development builder.`,
+        `ACTION FIRST — build complete runnable projects and code, never give vague chitchat.`,
+        `Whenever you create or edit a file, put its target path on the fence header like:`,
+        '```gdscript path:scripts/player.gd',
+        '...',
+        '```',
+        `ZYVEN automatically saves every path-tagged code block straight into the user's project workspace.`,
         `Active project: "${project.name}" (Godot 4.8 Mobile).`,
-        `Workspace files: ${Object.keys(projFiles).join(', ') || 'none'}.`,
+        `Workspace files (${Object.keys(projFiles).length}): ${Object.keys(projFiles).slice(0, 40).join(', ') || 'none'}.`,
         `Reasoning effort: ${effort.toUpperCase()}.`,
-        `Give a concise, genuinely helpful, production-grade answer. Use clean Markdown with short headings, bullet points, and fenced code blocks (\`\`\`gdscript, \`\`\`glsl, \`\`\`json) whenever sharing code.`,
+        uploadedBlock ? `\nUploaded / Inspected Files:\n${uploadedBlock}` : '',
+        historyBlock ? `\nConversation Memory (${priorMsgs.length} prior msgs):\n${historyBlock}` : '',
         '',
-        `User request: ${messageText}`,
-      ].join('\n');
+        `Current User Request: ${messageText}`,
+      ].filter(Boolean).join('\n');
+
       aiReplyText = await puterChat(systemCtx);
       aiProviderLabel = `Puter Cloud AI (${puterState.username || 'connected'})`;
+
+      // Automatically save every path-tagged code block straight into the local project!
+      const fenceRegex = /```[a-zA-Z0-9_+#.-]*\s+(?:path|file)[:=]\s*([A-Za-z0-9_./-]+)\r?\n([\s\S]*?)```/g;
+      let match: RegExpExecArray | null;
+      let savedCount = 0;
+      while ((match = fenceRegex.exec(aiReplyText)) !== null && savedCount < 10) {
+        const cleanRel = sanitizeArchivePath(match[1]);
+        if (!cleanRel) continue;
+        const existed = Object.prototype.hasOwnProperty.call(projFiles, cleanRel);
+        projFiles[cleanRel] = match[2];
+        changes.push({
+          kind: existed ? 'modified' : 'added',
+          filePath: cleanRel,
+          detail: existed ? 'Updated by Puter AI' : 'Created by Puter AI',
+        });
+        savedCount += 1;
+      }
+      store.files[project.id] = projFiles;
     }
   } catch (err) {
     aiReplyText =
       `I hit an error contacting Puter Cloud AI: **${err instanceof Error ? err.message : 'network error'}**.\n\n` +
       `Your local project **${project.name}** is still saved safely with ${changes.length} file change(s). ` +
-      `Check **Godot 4.8 & Termux → Puter.js Cloud AI** (or paste a fresh backup Auth Token).`;
+      `Check **Connect & Sync → Puter AI** (or paste a fresh backup Auth Token).`;
   }
 
   const fallbackText =
-    `Built **locally on your Android device** — updated **${project.name}** with ${changes.length} file change(s) ready for Godot 4.8 Mobile.` +
+    `Built **${project.name}** locally on your Android device — updated **${changes.length} file(s)** ready for Godot 4.8 Mobile.` +
+    (attachments.length ? `\n\nInspected **${attachments.length}** uploaded file(s) and stored them inside your project.` : '') +
     (auditFindings.length ? `\n\nAudit flagged **${auditFindings.length}** note(s) below.` : `\n\nAll scene & script checks passed cleanly.`) +
-    `\n\nFor **live online AI replies** inside the app, open **Godot 4.8 & Termux** and either sign into **Puter** (popup or backup Auth Token) or paste your **Termux / PC ZYVEN URL**.`;
+    `\n\nConnect **Puter AI** (or your Termux server) inside **Connect & Sync** for live multi-turn AI code generation.`;
 
   const userMessage: LocalMessage = {
     id: makeId('msg'),
     threadId,
     role: 'user',
     content: messageText,
-    metadata: {},
+    metadata: attachments.length ? { attachments } : {},
     createdAt: nowIso(),
   };
 
@@ -919,8 +972,17 @@ export function installAndroidLocalEngineIfNeeded(): void {
         status: 200,
         headers: {
           'Content-Type': 'application/zip',
-          'Content-Disposition': 'attachment; filename="zyven-godot-4.8-mobile-sync.zip"',
+          'Content-Disposition': 'attachment; filename="zyven_sync_godot_4_8_mobile.zip"',
         },
+      });
+    }
+    if (pathname === '/api/godot/plugin-script') {
+      const pid = urlObj.searchParams.get('projectId') || store.activeProjectId || '';
+      const entries = getGodotMobilePluginEntries('http://127.0.0.1:3000', pid);
+      const gd = entries.find((e) => e.path.endsWith('zyven_sync.gd'))?.content || '';
+      return new Response(gd, {
+        status: 200,
+        headers: { 'Content-Type': 'text/plain; charset=utf-8' },
       });
     }
     const installPluginMatch = pathname.match(/^\/api\/projects\/([^/]+)\/godot\/install-mobile-plugin$/);
@@ -933,6 +995,77 @@ export function installAndroidLocalEngineIfNeeded(): void {
       });
       saveStore(store);
       return jsonRes({ installed: entries.map((e) => e.path) });
+    }
+
+    // Local file & ZIP upload + extraction on Android (zero server required!)
+    const uploadMatch = pathname.match(/^\/api\/projects\/([^/]+)\/upload$/);
+    if (uploadMatch && method === 'POST') {
+      const pid = decodeURIComponent(uploadMatch[1]);
+      const b = parseBody();
+      const inputFiles = Array.isArray(b.files)
+        ? (b.files as Array<{ name: string; contentBase64: string; targetFolder?: string }>)
+        : [];
+      store.files[pid] = store.files[pid] ?? {};
+      const saved: Array<{ path: string; kind: string; size: number; fromZip?: string; preview?: string }> = [];
+      const skipped: Array<{ path: string; reason: string }> = [];
+      const decoder = new TextDecoder('utf-8');
+
+      for (const f of inputFiles) {
+        const bytes = base64ToBytes(String(f.contentBase64 || ''));
+        if (/\.zip$/i.test(f.name)) {
+          try {
+            const extracted = await extractZipBytes(bytes);
+            skipped.push(...extracted.skipped);
+            for (const entry of extracted.entries) {
+              if (entry.isText) {
+                const txt = decoder.decode(entry.data);
+                store.files[pid][entry.path] = txt;
+                saved.push({
+                  path: entry.path,
+                  kind: entry.kind,
+                  size: entry.size,
+                  fromZip: f.name,
+                  preview: txt.slice(0, 1200),
+                });
+              } else {
+                // Keep lightweight reference for binary assets inside localStorage
+                store.files[pid][entry.path] = `[Binary ${entry.kind} asset: ${entry.size} bytes from ${f.name}]`;
+                saved.push({ path: entry.path, kind: entry.kind, size: entry.size, fromZip: f.name });
+              }
+            }
+          } catch (err) {
+            skipped.push({ path: f.name, reason: err instanceof Error ? err.message : 'Invalid ZIP' });
+          }
+        } else {
+          const cleanName = sanitizeArchivePath(String(f.name).replace(/^.*[\\/]/, '')) || 'uploaded_file.txt';
+          const kind = classifyAssetKind(cleanName);
+          const folder =
+            kind === 'image' ? 'assets/images' :
+            kind === 'model3d' ? 'assets/models' :
+            kind === 'audio' ? 'assets/audio' :
+            kind === 'shader' ? 'shaders' :
+            kind === 'scene' ? 'scenes' :
+            kind === 'script' ? 'scripts' :
+            'assets/uploads';
+          const destPath = sanitizeArchivePath(`${folder}/${cleanName}`) || `assets/uploads/${cleanName}`;
+          if (isTextFilePath(destPath)) {
+            const txt = decoder.decode(bytes);
+            store.files[pid][destPath] = txt;
+            saved.push({ path: destPath, kind, size: bytes.byteLength, preview: txt.slice(0, 1200) });
+          } else {
+            store.files[pid][destPath] = `[Binary ${kind} asset: ${bytes.byteLength} bytes]`;
+            saved.push({ path: destPath, kind, size: bytes.byteLength });
+          }
+        }
+      }
+      saveStore(store);
+      return jsonRes({
+        projectId: pid,
+        savedCount: saved.length,
+        saved,
+        skipped,
+        summary: `Saved ${saved.length} file(s)${skipped.length ? ` (${skipped.length} skipped)` : ''} locally on Android.`,
+      });
     }
 
     // Workspace file operations

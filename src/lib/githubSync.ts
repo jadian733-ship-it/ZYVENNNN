@@ -1,13 +1,14 @@
 /**
  * GitHub Repo Sync & Auto-Update client.
- * Checks the configured GitHub repo for newer commits, changed files,
- * workflow runs, and APK releases so the app stays in sync with GitHub.
+ * - Caches status for 5 min (and missing releases for 30 min) so launch checks never burn rate limit.
+ * - Supports both fine-grained PATs (`Bearer`) and classic `ghp_` PATs (auto-fallback `token`).
+ * - Gives exact honest diagnostics for 401 invalid token, 403 missing PAT permission, vs true rate limit.
  */
 
 export interface GitHubSyncConfig {
-  repo: string; // "owner/repo"
+  repo: string;
   branch: string;
-  token: string; // optional PAT for private repos / higher rate limit
+  token: string;
   autoCheck: boolean;
 }
 
@@ -35,12 +36,18 @@ export const DEFAULT_GITHUB_REPO = 'jadian733-ship-it/ZYVENNNN';
 const CONFIG_KEY = 'zyven_github_sync_config_v1';
 const SYNCED_SHA_KEY = 'zyven_github_synced_sha_v1';
 const LAST_STATUS_KEY = 'zyven_github_last_status_v1';
+const DEFAULT_BRANCH_CACHE_KEY = 'zyven_github_default_branch_v1';
+const NO_RELEASE_CACHE_KEY = 'zyven_github_no_release_v1';
+
+const STATUS_CACHE_MS = 5 * 60 * 1000;
+const NO_RELEASE_CACHE_MS = 30 * 60 * 1000;
+
+function stripInvisible(raw: string): string {
+  return raw.replace(/[\u200B-\u200D\uFEFF\u00A0]/g, '').trim();
+}
 
 export function normalizeGitHubRepo(input: string): string {
-  // Strip zero-width spaces, BOM, NBSP, smart quotes, surrounding whitespace & URL prefixes
-  const cleaned = input
-    .replace(/[\u200B-\u200D\uFEFF\u00A0]/g, '')
-    .trim()
+  const cleaned = stripInvisible(input)
     .replace(/^["'`]+|["'`]+$/g, '')
     .replace(/^https?:\/\/(www\.)?github\.com\//i, '')
     .replace(/^github\.com\//i, '')
@@ -59,11 +66,10 @@ export function loadGitHubConfig(): GitHubSyncConfig {
     const raw = localStorage.getItem(CONFIG_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<GitHubSyncConfig>;
-      const repo = normalizeGitHubRepo(String(parsed.repo ?? '')) || DEFAULT_GITHUB_REPO;
       return {
-        repo,
-        branch: String(parsed.branch ?? '').replace(/[\u200B-\u200D\uFEFF\u00A0]/g, '').trim(),
-        token: String(parsed.token ?? '').replace(/[\u200B-\u200D\uFEFF\u00A0]/g, '').trim(),
+        repo: normalizeGitHubRepo(String(parsed.repo ?? '')) || DEFAULT_GITHUB_REPO,
+        branch: stripInvisible(String(parsed.branch ?? '')),
+        token: stripInvisible(String(parsed.token ?? '')),
         autoCheck: Boolean(parsed.autoCheck ?? true),
       };
     }
@@ -78,23 +84,25 @@ export function saveGitHubConfig(cfg: GitHubSyncConfig): void {
     CONFIG_KEY,
     JSON.stringify({
       repo: normalizeGitHubRepo(cfg.repo),
-      branch: cfg.branch.replace(/[\u200B-\u200D\uFEFF\u00A0]/g, '').trim(),
-      token: cfg.token.replace(/[\u200B-\u200D\uFEFF\u00A0]/g, '').trim(),
+      branch: stripInvisible(cfg.branch),
+      token: stripInvisible(cfg.token),
       autoCheck: Boolean(cfg.autoCheck),
     })
   );
 }
 
 export function getSyncedSha(): string | null {
-  return localStorage.getItem(SYNCED_SHA_KEY) || null;
+  try {
+    return localStorage.getItem(SYNCED_SHA_KEY) || null;
+  } catch {
+    return null;
+  }
 }
 
 export function markShaSynced(sha: string): void {
   localStorage.setItem(SYNCED_SHA_KEY, sha);
   const prev = getLastGitHubStatus();
-  if (prev) {
-    saveLastGitHubStatus({ ...prev, syncedSha: sha, updateAvailable: false });
-  }
+  if (prev) saveLastGitHubStatus({ ...prev, syncedSha: sha, updateAvailable: false });
 }
 
 export function getLastGitHubStatus(): GitHubUpdateStatus | null {
@@ -114,11 +122,109 @@ function saveLastGitHubStatus(status: GitHubUpdateStatus): void {
   }
 }
 
-export async function checkGitHubForUpdates(cfgOverride?: GitHubSyncConfig): Promise<GitHubUpdateStatus> {
+function getCachedBranch(repo: string): string | null {
+  try {
+    const raw = JSON.parse(localStorage.getItem(DEFAULT_BRANCH_CACHE_KEY) || '{}') as Record<string, string>;
+    return raw[repo] || null;
+  } catch {
+    return null;
+  }
+}
+
+function setCachedBranch(repo: string, branch: string): void {
+  try {
+    const raw = JSON.parse(localStorage.getItem(DEFAULT_BRANCH_CACHE_KEY) || '{}') as Record<string, string>;
+    raw[repo] = branch;
+    localStorage.setItem(DEFAULT_BRANCH_CACHE_KEY, JSON.stringify(raw));
+  } catch {
+    // Ignore
+  }
+}
+
+function shouldSkipReleaseCheck(repo: string): boolean {
+  try {
+    const raw = JSON.parse(localStorage.getItem(NO_RELEASE_CACHE_KEY) || '{}') as Record<string, number>;
+    return Boolean(raw[repo] && Date.now() - raw[repo] < NO_RELEASE_CACHE_MS);
+  } catch {
+    return false;
+  }
+}
+
+function markNoRelease(repo: string): void {
+  try {
+    const raw = JSON.parse(localStorage.getItem(NO_RELEASE_CACHE_KEY) || '{}') as Record<string, number>;
+    raw[repo] = Date.now();
+    localStorage.setItem(NO_RELEASE_CACHE_KEY, JSON.stringify(raw));
+  } catch {
+    // Ignore
+  }
+}
+
+async function ghFetch(url: string, token: string): Promise<Response> {
+  const baseHeaders: Record<string, string> = {
+    Accept: 'application/vnd.github+json',
+    'X-GitHub-Api-Version': '2022-11-28',
+  };
+  if (!token) {
+    return fetch(url, { headers: baseHeaders });
+  }
+  const first = await fetch(url, {
+    headers: { ...baseHeaders, Authorization: `Bearer ${token}` },
+  });
+  // Classic ghp_ tokens occasionally require "token" scheme in older proxies
+  if (first.status === 401 && /^ghp_/i.test(token)) {
+    return fetch(url, {
+      headers: { ...baseHeaders, Authorization: `token ${token}` },
+    });
+  }
+  return first;
+}
+
+async function explainGitHubError(res: Response, repo: string, branch: string, hasToken: boolean): Promise<string> {
+  let apiMsg = '';
+  try {
+    const body = (await res.json()) as { message?: string };
+    if (body?.message) apiMsg = body.message;
+  } catch {
+    // Ignore
+  }
+  const remaining = res.headers.get('x-ratelimit-remaining');
+  const resetEpoch = Number(res.headers.get('x-ratelimit-reset') || '0');
+  const minsUntilReset = resetEpoch ? Math.max(1, Math.ceil((resetEpoch * 1000 - Date.now()) / 60000)) : null;
+
+  if (res.status === 401) {
+    return hasToken
+      ? 'Your GitHub token was rejected (401). Double-check it wasn’t truncated, expired, or copied with extra spaces.'
+      : `GitHub requires a token to read "${repo}".`;
+  }
+  if (res.status === 403 || res.status === 429) {
+    if (remaining === '0' || /rate limit/i.test(apiMsg)) {
+      const waitTxt = minsUntilReset ? ` Resets in ~${minsUntilReset} min.` : '';
+      return hasToken
+        ? `GitHub rate limit reached even with your token.${waitTxt} Wait briefly before checking again.`
+        : `Public GitHub rate limit reached (60/hr).${waitTxt} Paste a GitHub token to raise it to 5,000/hr.`;
+    }
+    if (/resource not accessible/i.test(apiMsg)) {
+      return `Your PAT doesn't have permission for "${repo}". Enable Contents (Read-only) & Actions (Read-only) on the token.`;
+    }
+    return `GitHub denied access (HTTP ${res.status})${apiMsg ? `: ${apiMsg}` : '.'}`;
+  }
+  if (res.status === 404) {
+    return hasToken
+      ? `Couldn't find "${repo}" (branch "${branch}"). Check repo spelling or make sure your PAT has access to this repository.`
+      : `Repo "${repo}" or branch "${branch}" not found (add a token if private).`;
+  }
+  return `GitHub API returned HTTP ${res.status}${apiMsg ? `: ${apiMsg}` : '.'}`;
+}
+
+export async function checkGitHubForUpdates(
+  cfgOverride?: GitHubSyncConfig,
+  opts?: { force?: boolean }
+): Promise<GitHubUpdateStatus> {
   const cfg = cfgOverride ?? loadGitHubConfig();
   const repo = normalizeGitHubRepo(cfg.repo);
-  let branch = cfg.branch.replace(/[\u200B-\u200D\uFEFF\u00A0]/g, '').trim();
-  const token = cfg.token.replace(/[\u200B-\u200D\uFEFF\u00A0]/g, '').trim();
+  let branch = stripInvisible(cfg.branch);
+  const token = stripInvisible(cfg.token);
   const syncedSha = getSyncedSha();
   const actionsUrl = repo ? `https://github.com/${repo}/actions` : 'https://github.com';
 
@@ -143,62 +249,45 @@ export async function checkGitHubForUpdates(cfgOverride?: GitHubSyncConfig): Pro
     };
   }
 
-  const headers: Record<string, string> = {
-    Accept: 'application/vnd.github+json',
-  };
-  if (token) {
-    headers.Authorization = `Bearer ${token}`;
+  // Return cached status on automatic launch checks to preserve API quota
+  if (!opts?.force) {
+    const cached = getLastGitHubStatus();
+    if (
+      cached &&
+      !cached.error &&
+      cached.repo.toLowerCase() === repo.toLowerCase() &&
+      Date.now() - Date.parse(cached.checkedAt) < STATUS_CACHE_MS
+    ) {
+      return cached;
+    }
   }
 
   try {
-    // Auto-detect default branch from repo metadata so main/master/custom branches all work seamlessly
-    let detectedDefaultBranch = 'main';
-    try {
-      const repoRes = await fetch(`https://api.github.com/repos/${repo}`, { headers });
-      if (repoRes.status === 404) {
-        throw new Error(
-          `GitHub couldn't find "${repo}". Check the spelling or paste a GitHub token if the repo is private.`
-        );
+    let detectedDefaultBranch = getCachedBranch(repo) || '';
+    if (!branch && !detectedDefaultBranch) {
+      const repoRes = await ghFetch(`https://api.github.com/repos/${repo}`, token);
+      if (!repoRes.ok) {
+        throw new Error(await explainGitHubError(repoRes, repo, 'main', Boolean(token)));
       }
-      if (repoRes.status === 403) {
-        throw new Error('GitHub API rate limit reached — add a GitHub token to continue.');
-      }
-      if (repoRes.ok) {
-        const repoMeta = (await repoRes.json()) as { default_branch?: string };
-        if (repoMeta.default_branch) detectedDefaultBranch = repoMeta.default_branch;
-      }
-    } catch (metaErr) {
-      if (metaErr instanceof Error && /GitHub couldn't find|rate limit/i.test(metaErr.message)) {
-        throw metaErr;
-      }
-      // Continue with fallback branch if metadata request failed transiently
+      const repoMeta = (await repoRes.json()) as { default_branch?: string };
+      detectedDefaultBranch = repoMeta.default_branch || 'main';
+      setCachedBranch(repo, detectedDefaultBranch);
     }
 
-    if (!branch) {
-      branch = detectedDefaultBranch;
-    }
+    if (!branch) branch = detectedDefaultBranch || 'main';
 
-    let commitRes = await fetch(
+    let commitRes = await ghFetch(
       `https://api.github.com/repos/${repo}/commits/${encodeURIComponent(branch)}`,
-      { headers }
+      token
     );
-    // If the user's saved branch doesn't exist, retry automatically with the detected default branch
-    if (commitRes.status === 404 && branch !== detectedDefaultBranch) {
-      branch = detectedDefaultBranch;
-      commitRes = await fetch(
-        `https://api.github.com/repos/${repo}/commits/${encodeURIComponent(branch)}`,
-        { headers }
-      );
+    if (commitRes.status === 404 && !cfg.branch.trim() && branch !== 'master') {
+      branch = 'master';
+      commitRes = await ghFetch(`https://api.github.com/repos/${repo}/commits/master`, token);
     }
     if (!commitRes.ok) {
-      throw new Error(
-        commitRes.status === 404
-          ? `Branch "${branch}" not found on "${repo}". Leave branch blank to auto-detect.`
-          : commitRes.status === 403
-          ? 'GitHub API rate limit reached — add a GitHub token to continue.'
-          : `GitHub API returned HTTP ${commitRes.status}.`
-      );
+      throw new Error(await explainGitHubError(commitRes, repo, branch, Boolean(token)));
     }
+    setCachedBranch(repo, branch);
 
     const commitData = (await commitRes.json()) as {
       sha?: string;
@@ -212,12 +301,12 @@ export async function checkGitHubForUpdates(cfgOverride?: GitHubSyncConfig): Pro
       .filter(Boolean)
       .slice(0, 12);
 
-    // Compare against last synced SHA to list exact changed files across commits
+    // Only call compare when synced SHA actually differs (saves 1 request)
     if (syncedSha && latestSha && syncedSha !== latestSha) {
       try {
-        const cmpRes = await fetch(
+        const cmpRes = await ghFetch(
           `https://api.github.com/repos/${repo}/compare/${encodeURIComponent(syncedSha)}...${encodeURIComponent(latestSha)}`,
-          { headers }
+          token
         );
         if (cmpRes.ok) {
           const cmpData = (await cmpRes.json()) as { files?: Array<{ filename?: string }> };
@@ -229,33 +318,37 @@ export async function checkGitHubForUpdates(cfgOverride?: GitHubSyncConfig): Pro
       }
     }
 
-    // Check latest release APK (optional — public/private)
+    // Optional release APK check (cached when 404 to prevent noisy errors & wasted quota)
     let releaseVersion: string | null = null;
     let releaseApkUrl: string | null = null;
-    try {
-      const relRes = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, { headers });
-      if (relRes.ok) {
-        const rel = (await relRes.json()) as {
-          tag_name?: string;
-          html_url?: string;
-          assets?: Array<{ name?: string; browser_download_url?: string }>;
-        };
-        releaseVersion = rel.tag_name ?? null;
-        const apk = (rel.assets ?? []).find((a) => /\.apk$/i.test(a.name ?? ''));
-        releaseApkUrl = apk?.browser_download_url ?? rel.html_url ?? null;
+    if (!shouldSkipReleaseCheck(repo) || opts?.force) {
+      try {
+        const relRes = await ghFetch(`https://api.github.com/repos/${repo}/releases/latest`, token);
+        if (relRes.status === 404) {
+          markNoRelease(repo);
+        } else if (relRes.ok) {
+          const rel = (await relRes.json()) as {
+            tag_name?: string;
+            html_url?: string;
+            assets?: Array<{ name?: string; browser_download_url?: string }>;
+          };
+          releaseVersion = rel.tag_name ?? null;
+          const apk = (rel.assets ?? []).find((a) => /\.apk$/i.test(a.name ?? ''));
+          releaseApkUrl = apk?.browser_download_url ?? rel.html_url ?? null;
+        }
+      } catch {
+        // Optional
       }
-    } catch {
-      // No releases yet
     }
 
-    // Check latest GitHub Actions run status
+    // Latest GitHub Actions build status
     let latestRunStatus: string | null = null;
     let latestRunConclusion: string | null = null;
     try {
-      const runRes = await fetch(`https://api.github.com/repos/${repo}/actions/runs?per_page=1`, { headers });
+      const runRes = await ghFetch(`https://api.github.com/repos/${repo}/actions/runs?per_page=1`, token);
       if (runRes.ok) {
         const runData = (await runRes.json()) as {
-          workflow_runs?: Array<{ status?: string; conclusion?: string; html_url?: string }>;
+          workflow_runs?: Array<{ status?: string; conclusion?: string }>;
         };
         const r = runData.workflow_runs?.[0];
         if (r) {
@@ -291,7 +384,7 @@ export async function checkGitHubForUpdates(cfgOverride?: GitHubSyncConfig): Pro
     const failed: GitHubUpdateStatus = {
       checkedAt: new Date().toISOString(),
       repo,
-      branch,
+      branch: branch || 'main',
       latestSha: null,
       syncedSha,
       latestMessage: null,

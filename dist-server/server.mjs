@@ -84370,6 +84370,23 @@ function writeWorkspaceFile(projectId, relPath, content, opts) {
     checkpointId
   };
 }
+function writeWorkspaceBinaryFile(projectId, relPath, data, opts) {
+  const base = getProjectDir(projectId);
+  const abs = resolveSafeWorkspacePath(base, relPath);
+  const normalizedRel = toRelativeWorkspacePath(base, abs);
+  fs2.mkdirSync(path3.dirname(abs), { recursive: true });
+  fs2.writeFileSync(abs, data);
+  const stat3 = fs2.statSync(abs);
+  logActivity({
+    projectId,
+    agentId: opts?.agentId ?? "user",
+    category: "workspace",
+    level: "info",
+    message: `Uploaded binary asset ${normalizedRel} (${stat3.size} bytes)`,
+    metadata: { path: normalizedRel }
+  });
+  return { path: normalizedRel, size: stat3.size };
+}
 function createWorkspaceFolder(projectId, relPath) {
   const base = getProjectDir(projectId);
   const abs = resolveSafeWorkspacePath(base, relPath);
@@ -111621,6 +111638,200 @@ echo "Done! Next step: zyven pair-code ${base} <YOUR-6-CHAR-CODE>"
 `;
 }
 
+// shared/zipExtract.ts
+var MAX_FILES = 120;
+var MAX_TOTAL_BYTES = 15 * 1024 * 1024;
+var MAX_ENTRY_BYTES = 2 * 1024 * 1024;
+var TEXT_EXTENSIONS = /* @__PURE__ */ new Set([
+  ".gd",
+  ".tscn",
+  ".tres",
+  ".gf",
+  ".gdshader",
+  ".glsl",
+  ".wgsl",
+  ".godot",
+  ".cfg",
+  ".ini",
+  ".json",
+  ".md",
+  ".txt",
+  ".csv",
+  ".xml",
+  ".yaml",
+  ".yml",
+  ".ts",
+  ".tsx",
+  ".js",
+  ".mjs",
+  ".cjs",
+  ".jsx",
+  ".css",
+  ".html",
+  ".svg",
+  ".cs",
+  ".cpp",
+  ".h",
+  ".hpp",
+  ".py",
+  ".lua",
+  ".rs",
+  ".sh",
+  ".obj",
+  ".mtl",
+  ".gltf"
+]);
+function classifyAssetKind(filePath) {
+  const lower2 = filePath.toLowerCase();
+  const ext = lower2.includes(".") ? lower2.slice(lower2.lastIndexOf(".")) : "";
+  if ([".gd", ".ts", ".tsx", ".js", ".mjs", ".cs", ".cpp", ".h", ".py", ".lua", ".rs", ".sh"].includes(ext)) return "script";
+  if ([".tscn", ".tres"].includes(ext)) return "scene";
+  if ([".gf", ".gdshader", ".glsl", ".wgsl"].includes(ext)) return "shader";
+  if ([".glb", ".gltf", ".obj", ".mtl", ".fbx"].includes(ext)) return "model3d";
+  if ([".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg"].includes(ext)) return "image";
+  if ([".wav", ".ogg", ".mp3", ".flac"].includes(ext)) return "audio";
+  if ([".godot", ".cfg", ".ini", ".json", ".toml", ".yaml", ".yml"].includes(ext) || lower2.endsWith("project.godot")) return "config";
+  if (TEXT_EXTENSIONS.has(ext)) return "text";
+  return "binary";
+}
+function isTextFilePath(filePath) {
+  const lower2 = filePath.toLowerCase();
+  const ext = lower2.includes(".") ? lower2.slice(lower2.lastIndexOf(".")) : "";
+  return TEXT_EXTENSIONS.has(ext) || lower2.endsWith("dockerfile") || lower2.endsWith("makefile");
+}
+function sanitizeArchivePath(raw) {
+  if (!raw || raw.includes("\0")) return null;
+  const cleaned = raw.replace(/\\/g, "/").replace(/^\.\//, "");
+  if (cleaned.startsWith("/") || /^[a-zA-Z]:/.test(cleaned)) return null;
+  if (cleaned.endsWith("/")) return null;
+  const parts = cleaned.split("/").filter((p) => p.length > 0 && p !== ".");
+  if (parts.length === 0) return null;
+  if (parts.some((p) => p === "..")) return null;
+  if (parts[0] === "__MACOSX" || parts[parts.length - 1] === ".DS_Store") return null;
+  if (parts.some((p) => p === "node_modules" || p === ".git" || p === ".godot")) return null;
+  return parts.join("/");
+}
+async function inflateRaw(data) {
+  if (typeof DecompressionStream !== "undefined") {
+    const stream = new DecompressionStream("deflate-raw");
+    const writer = stream.writable.getWriter();
+    const copy = new Uint8Array(data.byteLength);
+    copy.set(data);
+    await writer.write(copy);
+    await writer.close();
+    const ab = await new Response(stream.readable).arrayBuffer();
+    return new Uint8Array(ab);
+  }
+  throw new Error("ZIP deflate decompression is unavailable in this runtime.");
+}
+async function extractZipBytes(zipBytes) {
+  const view = new DataView(zipBytes.buffer, zipBytes.byteOffset, zipBytes.byteLength);
+  const decoder = new TextDecoder("utf-8");
+  const minEocd = Math.max(0, zipBytes.length - 65557);
+  let eocdOffset = -1;
+  for (let i2 = zipBytes.length - 22; i2 >= minEocd; i2--) {
+    if (view.getUint32(i2, true) === 101010256) {
+      eocdOffset = i2;
+      break;
+    }
+  }
+  if (eocdOffset === -1) {
+    throw new Error("Invalid ZIP file (missing end-of-central-directory marker).");
+  }
+  const totalEntries = view.getUint16(eocdOffset + 10, true);
+  const cdOffset = view.getUint32(eocdOffset + 16, true);
+  let pos = cdOffset;
+  const entries = [];
+  const skipped = [];
+  let totalBytes = 0;
+  for (let i2 = 0; i2 < totalEntries; i2++) {
+    if (pos + 46 > zipBytes.length || view.getUint32(pos, true) !== 33639248) break;
+    const method = view.getUint16(pos + 10, true);
+    const compressedSize = view.getUint32(pos + 20, true);
+    const uncompressedSize = view.getUint32(pos + 24, true);
+    const nameLen = view.getUint16(pos + 28, true);
+    const extraLen = view.getUint16(pos + 30, true);
+    const commentLen = view.getUint16(pos + 32, true);
+    const externalAttr = view.getUint32(pos + 38, true);
+    const localHeaderOffset = view.getUint32(pos + 42, true);
+    const rawName = decoder.decode(zipBytes.subarray(pos + 46, pos + 46 + nameLen));
+    pos += 46 + nameLen + extraLen + commentLen;
+    const unixMode = externalAttr >>> 16 & 61440;
+    if (unixMode === 40960) {
+      skipped.push({ path: rawName, reason: "symlink skipped" });
+      continue;
+    }
+    const safePath = sanitizeArchivePath(rawName);
+    if (!safePath) {
+      if (!rawName.endsWith("/") && !rawName.startsWith("__MACOSX")) {
+        skipped.push({ path: rawName, reason: "unsafe or ignored path" });
+      }
+      continue;
+    }
+    if (entries.length >= MAX_FILES) {
+      skipped.push({ path: safePath, reason: `max file limit (${MAX_FILES}) reached` });
+      continue;
+    }
+    if (uncompressedSize > MAX_ENTRY_BYTES) {
+      skipped.push({ path: safePath, reason: "exceeds 2 MB per-file limit" });
+      continue;
+    }
+    if (totalBytes + uncompressedSize > MAX_TOTAL_BYTES) {
+      skipped.push({ path: safePath, reason: "exceeds 15 MB total extraction limit" });
+      continue;
+    }
+    if (localHeaderOffset + 30 > zipBytes.length || view.getUint32(localHeaderOffset, true) !== 67324752) {
+      skipped.push({ path: safePath, reason: "corrupt local header" });
+      continue;
+    }
+    const lhNameLen = view.getUint16(localHeaderOffset + 26, true);
+    const lhExtraLen = view.getUint16(localHeaderOffset + 28, true);
+    const dataStart = localHeaderOffset + 30 + lhNameLen + lhExtraLen;
+    const dataEnd = dataStart + compressedSize;
+    if (dataEnd > zipBytes.length) {
+      skipped.push({ path: safePath, reason: "truncated entry payload" });
+      continue;
+    }
+    const compressed = zipBytes.subarray(dataStart, dataEnd);
+    let outBytes;
+    if (method === 0) {
+      outBytes = compressed.slice();
+    } else if (method === 8) {
+      try {
+        outBytes = await inflateRaw(compressed);
+      } catch {
+        skipped.push({ path: safePath, reason: "failed deflate decompression" });
+        continue;
+      }
+    } else {
+      skipped.push({ path: safePath, reason: `unsupported compression method ${method}` });
+      continue;
+    }
+    if (outBytes.byteLength > MAX_ENTRY_BYTES || totalBytes + outBytes.byteLength > MAX_TOTAL_BYTES) {
+      skipped.push({ path: safePath, reason: "decompressed size exceeds limit" });
+      continue;
+    }
+    totalBytes += outBytes.byteLength;
+    entries.push({
+      path: safePath,
+      data: outBytes,
+      size: outBytes.byteLength,
+      compressedSize,
+      method,
+      kind: classifyAssetKind(safePath),
+      isText: isTextFilePath(safePath)
+    });
+  }
+  return { entries, skipped, totalBytes };
+}
+function base64ToBytes(b64) {
+  const cleaned = b64.includes(",") ? b64.split(",").pop() || "" : b64;
+  const bin = atob(cleaned);
+  const out = new Uint8Array(bin.length);
+  for (let i2 = 0; i2 < bin.length; i2++) out[i2] = bin.charCodeAt(i2);
+  return out;
+}
+
 // backend/aiCapabilities.ts
 var CAPABILITY_DEFS = [
   // 1-10 Architecture
@@ -113891,6 +114102,38 @@ position = Vector3(0, 0, -2)
   }
   return false;
 }
+function applyAiCodeBlocks(projectId, replyText, changes) {
+  let written = 0;
+  const regex = /```[a-zA-Z0-9_+#.-]*\s+(?:path|file)[:=]\s*([A-Za-z0-9_./-]+)\r?\n([\s\S]*?)```/g;
+  let m2;
+  while ((m2 = regex.exec(replyText)) !== null && written < 10) {
+    const relPath = m2[1].replace(/^\/+/, "").replace(/\\/g, "/");
+    if (relPath.includes("..") || relPath.startsWith(".")) continue;
+    const code = m2[2];
+    let existed = false;
+    try {
+      readWorkspaceFile(projectId, relPath);
+      existed = true;
+    } catch {
+      existed = false;
+    }
+    try {
+      writeWorkspaceFile(projectId, relPath, code, {
+        agentId: "gameplay-engineer",
+        createCheckpoint: existed,
+        reason: "Written directly by ZYVEN AI chat turn"
+      });
+      changes.push({
+        kind: existed ? "modified" : "added",
+        filePath: relPath,
+        detail: existed ? "Updated directly by AI" : "Created directly by AI"
+      });
+      written += 1;
+    } catch {
+    }
+  }
+  return written;
+}
 async function runAutonomousChatTurn(input2) {
   const effort = input2.reasoningEffort ?? "deep";
   const emit = (phase, label, filePath, agentName) => {
@@ -113898,6 +114141,7 @@ async function runAutonomousChatTurn(input2) {
   };
   const text = input2.message.trim();
   const q = text.toLowerCase();
+  const attachments = input2.attachments ?? [];
   let project = input2.projectId ? getProject(input2.projectId) : null;
   let createdProject = false;
   const ctxBefore = analyzeWorkspaceContext(project);
@@ -113905,12 +114149,24 @@ async function runAutonomousChatTurn(input2) {
   const userMessage = appendChatMessage({
     threadId: thread.id,
     role: "user",
-    content: text
+    content: text,
+    metadata: attachments.length ? { attachments } : void 0
   });
   const steps = [];
   const artifacts = [];
   const changes = [];
   const liveLogs = [];
+  if (attachments.length > 0) {
+    emit("read", `Inspecting ${attachments.length} uploaded file(s)/asset(s)...`, attachments[0].path, "Asset Inspector");
+    steps.push({
+      agentId: "asset-manager",
+      agentName: "Asset Inspector",
+      role: "Uploads & ZIPs",
+      action: `Inspected ${attachments.length} file(s): ${attachments.slice(0, 5).map((a) => a.name).join(", ")}${attachments.length > 5 ? "..." : ""}`,
+      status: "done",
+      artifactPath: attachments[0].path
+    });
+  }
   const logAction = (phase, label, filePath, agentName) => {
     liveLogs.push(label);
     emit(phase, label, filePath, agentName);
@@ -114235,8 +114491,24 @@ async function runAutonomousChatTurn(input2) {
   if (apiKey && apiKey !== "MY_GEMINI_API_KEY") {
     const started = Date.now();
     try {
-      const history = getChatMessages(thread.id).slice(-6);
-      const historyStr = history.map((m2) => `${m2.role === "user" ? "User" : "ZYVEN"}: ${m2.content.slice(0, 300)}`).join("\n");
+      const history = getChatMessages(thread.id).slice(-20);
+      const historyStr = history.map((m2) => `${m2.role === "user" ? "User" : "ZYVEN"}: ${m2.content.slice(0, 900)}`).join("\n\n");
+      const inspectedSnippets = [];
+      for (const att of attachments.slice(0, 8)) {
+        if (att.preview) {
+          inspectedSnippets.push(`### Uploaded: ${att.path} (${att.kind})
+${att.preview.slice(0, 1200)}`);
+        } else if (project) {
+          try {
+            const rf = readWorkspaceFile(project.id, att.path);
+            inspectedSnippets.push(`### File: ${att.path}
+${rf.content.slice(0, 1200)}`);
+          } catch {
+            inspectedSnippets.push(`### Uploaded asset: ${att.path} (${att.kind}, ${att.size ?? 0} bytes)`);
+          }
+        }
+      }
+      const learnedCtx = recalled.map((r2) => `- ${r2.topic}: ${r2.summary}`).join("\n");
       const ai = new GoogleGenAI2({ apiKey, httpOptions: { headers: { "User-Agent": "aistudio-build" } } });
       const res = await ai.interactions.create({
         model: "gemini-helium",
@@ -114244,22 +114516,47 @@ async function runAutonomousChatTurn(input2) {
         generation_config: {
           thinking_level: mapEffortToGeminiThinking(effort)
         },
-        system_instruction: "You are ZYVEN, a calm, frontier-tier autonomous game-development studio director. Reason deeply, be honest and precise, cite exact files/assets/audit findings from the completed actions, and summarize concisely in 2-4 crisp sentences plus one sharp next step.",
-        input: `Effort: ${effort.toUpperCase()}
-Workspace context: ${ctxBefore.summary}
-Recent conversation:
-${historyStr}
-
-Completed real actions:
-${steps.map((s2) => `- ${s2.agentName}: ${s2.action}`).join("\n")}
-
-Audit findings: ${auditFindings.length === 0 ? "None" : auditFindings.map((f3) => `[${f3.severity}] ${f3.filePath}: ${f3.message}`).join(" | ")}
-
-Project: ${project?.name ?? "none"}`
+        system_instruction: [
+          "You are ZYVEN, a frontier-grade autonomous Godot 4.8 & game-development builder.",
+          "ACTION FIRST \u2014 never chitchat or give vague advice when the user asks you to build, inspect, fix, or create.",
+          "Whenever creating or editing real project code, output complete fenced code blocks with the target path on the fence header like:",
+          "```gdscript path:scripts/player.gd",
+          "...",
+          "```",
+          "Supported extensions: .gd, .tscn, .tres, .gf, .gdshader, .json, .html, .ts. ZYVEN automatically saves every path-tagged block straight into the project workspace!",
+          "Use clean Markdown headings, bullet points, and reference exact filenames, assets, and conversation history decisions."
+        ].join("\n"),
+        input: [
+          `Effort: ${effort.toUpperCase()}`,
+          `Active Project: ${project ? `${project.name} (${project.engine} ${project.engineVersion})` : "none"}`,
+          `Workspace Context: ${ctxBefore.summary}`,
+          learnedCtx ? `Learned Knowledge (.gf/rules):
+${learnedCtx}` : "",
+          inspectedSnippets.length ? `Uploaded / Inspected Files:
+${inspectedSnippets.join("\n\n")}` : "",
+          `Full Recent Conversation Memory (${history.length} msgs):
+${historyStr}`,
+          `Completed Automated Actions:
+${steps.map((s2) => `- ${s2.agentName}: ${s2.action}`).join("\n") || "- none"}`,
+          `Audit Findings: ${auditFindings.length === 0 ? "None" : auditFindings.map((f3) => `[${f3.severity}] ${f3.filePath}: ${f3.message}`).join(" | ")}`,
+          `Current User Request: ${text}`
+        ].filter(Boolean).join("\n\n")
       });
       if (res.output_text?.trim()) {
         replyText = res.output_text.trim();
         providerUsed = `gemini-helium (${effort})`;
+        if (project) {
+          const appliedCount = applyAiCodeBlocks(project.id, replyText, changes);
+          if (appliedCount > 0) {
+            steps.push({
+              agentId: "gameplay-engineer",
+              agentName: "AI Code Writer",
+              role: "Direct File Write",
+              action: `Saved ${appliedCount} custom file(s) straight into "${project.name}".`,
+              status: "done"
+            });
+          }
+        }
         recordProviderRequest({ providerId: "gemini", model: "gemini-helium", projectId: project?.id ?? null, status: "ok", durationMs: Date.now() - started });
       }
     } catch (err) {
@@ -121846,6 +122143,42 @@ Warnings: ${preview.warnings.join("; ")}` : ""}`,
     });
     res.json({ updatedCount, checkpointId: cp.id });
   }));
+  app.get("/api/cli/projects/:id/pull", requireCliAuth, asyncRoute((req, res) => {
+    const device = req.cliDevice;
+    touchCliTokenDevice(device.id);
+    const project = getProject(String(req.params.id));
+    if (!project) return sendError(res, 404, "Project not found.", "NOT_FOUND");
+    const files = collectTextFiles(project.id).map((f3) => ({ path: f3.relPath, content: f3.content }));
+    res.json({ project: { id: project.id, name: project.name, engine: project.engine }, files });
+  }));
+  app.post("/api/cli/projects/:id/push", requireCliAuth, asyncRoute((req, res) => {
+    const device = req.cliDevice;
+    touchCliTokenDevice(device.id);
+    const project = getProject(String(req.params.id));
+    if (!project) return sendError(res, 404, "Project not found.", "NOT_FOUND");
+    const schema = external_exports.object({
+      files: external_exports.array(
+        external_exports.object({
+          path: external_exports.string().min(1).max(240),
+          content: external_exports.string().max(524288)
+        })
+      ).max(200)
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) return sendError(res, 400, parsed.error.issues[0].message);
+    const cp = createProjectCheckpoint(
+      project.id,
+      `Before Godot push (${device.label})`,
+      "Automatic safety checkpoint before mobile plugin push",
+      "godot-mobile"
+    );
+    let updatedCount = 0;
+    for (const file2 of parsed.data.files) {
+      writeWorkspaceFile(project.id, file2.path, file2.content, { agentId: "godot-mobile", createCheckpoint: false });
+      updatedCount += 1;
+    }
+    res.json({ updatedCount, checkpointId: cp.id });
+  }));
   app.post("/api/cli/qa/:id", requireCliAuth, asyncRoute((req, res) => {
     const device = req.cliDevice;
     touchCliTokenDevice(device.id);
@@ -122107,32 +122440,36 @@ Warnings: ${preview.warnings.join("; ")}` : ""}`,
     if (!isSafeIdentifier(id)) return sendError(res, 400, "Invalid thread id.");
     res.json({ deleted: deleteChatThread(id) });
   });
+  const chatPayloadSchema = external_exports.object({
+    threadId: external_exports.string().min(1).max(80).optional(),
+    projectId: external_exports.string().min(1).max(80).nullable().optional(),
+    message: external_exports.string().min(1).max(12e3),
+    reasoningEffort: external_exports.enum(["fast", "balanced", "deep", "max"]).optional(),
+    attachments: external_exports.array(
+      external_exports.object({
+        name: external_exports.string().max(180),
+        path: external_exports.string().max(260),
+        kind: external_exports.string().max(40),
+        size: external_exports.number().nonnegative().optional(),
+        preview: external_exports.string().max(4e3).optional()
+      })
+    ).max(60).optional()
+  });
   app.post("/api/chat/send", asyncRoute(async (req, res) => {
-    const schema = external_exports.object({
-      threadId: external_exports.string().min(1).max(80).optional(),
-      projectId: external_exports.string().min(1).max(80).nullable().optional(),
-      message: external_exports.string().min(1).max(2e3),
-      reasoningEffort: external_exports.enum(["fast", "balanced", "deep", "max"]).optional()
-    });
-    const parsed = schema.safeParse(req.body ?? {});
+    const parsed = chatPayloadSchema.safeParse(req.body ?? {});
     if (!parsed.success) return sendError(res, 400, parsed.error.issues[0].message);
     const out = await runAutonomousChatTurn({
       threadId: parsed.data.threadId,
       projectId: parsed.data.projectId ?? null,
       message: parsed.data.message,
       reasoningEffort: parsed.data.reasoningEffort,
+      attachments: parsed.data.attachments,
       serverUrl: getServerUrl(req)
     });
     res.json(out);
   }));
   app.post("/api/chat/stream", async (req, res) => {
-    const schema = external_exports.object({
-      threadId: external_exports.string().min(1).max(80).optional(),
-      projectId: external_exports.string().min(1).max(80).nullable().optional(),
-      message: external_exports.string().min(1).max(2e3),
-      reasoningEffort: external_exports.enum(["fast", "balanced", "deep", "max"]).optional()
-    });
-    const parsed = schema.safeParse(req.body ?? {});
+    const parsed = chatPayloadSchema.safeParse(req.body ?? {});
     if (!parsed.success) {
       res.status(400).json({ error: { message: parsed.error.issues[0].message } });
       return;
@@ -122153,6 +122490,7 @@ data: ${JSON.stringify(data)}
         projectId: parsed.data.projectId ?? null,
         message: parsed.data.message,
         reasoningEffort: parsed.data.reasoningEffort,
+        attachments: parsed.data.attachments,
         serverUrl: getServerUrl(req),
         onProgress: (ev) => writeEv("progress", ev)
       });
@@ -122163,6 +122501,92 @@ data: ${JSON.stringify(data)}
       res.end();
     }
   });
+  app.post("/api/projects/:id/upload", import_express.default.json({ limit: "24mb" }), asyncRoute(async (req, res) => {
+    const project = getProject(String(req.params.id));
+    if (!project) return sendError(res, 404, "Project not found.", "NOT_FOUND");
+    const schema = external_exports.object({
+      files: external_exports.array(
+        external_exports.object({
+          name: external_exports.string().min(1).max(240),
+          contentBase64: external_exports.string().min(1).max(2e7),
+          targetFolder: external_exports.string().max(120).optional()
+        })
+      ).min(1).max(25)
+    });
+    const parsed = schema.safeParse(req.body ?? {});
+    if (!parsed.success) return sendError(res, 400, parsed.error.issues[0].message);
+    const saved = [];
+    const skipped = [];
+    const decoder = new TextDecoder("utf-8");
+    for (const file2 of parsed.data.files) {
+      const bytes = base64ToBytes(file2.contentBase64);
+      const isZip = /\.zip$/i.test(file2.name);
+      if (isZip) {
+        const extracted = await extractZipBytes(bytes);
+        skipped.push(...extracted.skipped);
+        for (const entry of extracted.entries) {
+          if (entry.isText) {
+            const text = decoder.decode(entry.data);
+            writeWorkspaceFile(project.id, entry.path, text, { agentId: "user-upload", createCheckpoint: false });
+            saved.push({
+              path: entry.path,
+              kind: entry.kind,
+              size: entry.size,
+              fromZip: file2.name,
+              preview: text.slice(0, 1200)
+            });
+          } else {
+            writeWorkspaceBinaryFile(project.id, entry.path, entry.data, { agentId: "user-upload" });
+            saved.push({ path: entry.path, kind: entry.kind, size: entry.size, fromZip: file2.name });
+          }
+        }
+      } else {
+        const cleanName = sanitizeArchivePath(file2.name.replace(/^.*[\\/]/, "")) || "uploaded_file.bin";
+        const kind = classifyAssetKind(cleanName);
+        const defaultFolder = file2.targetFolder?.replace(/^\/+|\/+$/g, "") || (kind === "image" ? "assets/images" : kind === "model3d" ? "assets/models" : kind === "audio" ? "assets/audio" : kind === "shader" ? "shaders" : kind === "scene" ? "scenes" : kind === "script" ? "scripts" : "assets/uploads");
+        const destPath = sanitizeArchivePath(`${defaultFolder}/${cleanName}`) || `assets/uploads/${cleanName}`;
+        if (isTextFilePath(destPath)) {
+          const text = decoder.decode(bytes);
+          writeWorkspaceFile(project.id, destPath, text, { agentId: "user-upload", createCheckpoint: false });
+          saved.push({ path: destPath, kind, size: bytes.byteLength, preview: text.slice(0, 1200) });
+        } else {
+          writeWorkspaceBinaryFile(project.id, destPath, bytes, { agentId: "user-upload" });
+          saved.push({ path: destPath, kind, size: bytes.byteLength });
+        }
+      }
+    }
+    const manifestPath = "assets/game_manifest.json";
+    let manifest = {
+      project: project.name,
+      assets: []
+    };
+    try {
+      manifest = JSON.parse(readWorkspaceFile(project.id, manifestPath).content);
+    } catch {
+      manifest = { project: project.name, assets: [] };
+    }
+    for (const s2 of saved) {
+      if (!manifest.assets.some((a) => a.path === s2.path)) {
+        manifest.assets.push({
+          kind: s2.kind,
+          path: s2.path,
+          name: s2.path.split("/").pop() || s2.path,
+          addedAt: (/* @__PURE__ */ new Date()).toISOString()
+        });
+      }
+    }
+    writeWorkspaceFile(project.id, manifestPath, JSON.stringify(manifest, null, 2), {
+      agentId: "asset-manager",
+      createCheckpoint: false
+    });
+    res.json({
+      projectId: project.id,
+      savedCount: saved.length,
+      saved,
+      skipped,
+      summary: `Uploaded & indexed ${saved.length} file(s)${skipped.length ? ` (${skipped.length} skipped)` : ""} into ${project.name}.`
+    });
+  }));
   app.get("/api/ui/palettes", (_req, res) => {
     res.json({ palettes: UI_PALETTES });
   });
@@ -122261,6 +122685,13 @@ data: ${JSON.stringify(data)}
     res.setHeader("Content-Type", "application/zip");
     res.setHeader("Content-Disposition", 'attachment; filename="zyven_sync_godot_4_8_mobile.zip"');
     res.send(zip);
+  });
+  app.get("/api/godot/plugin-script", (req, res) => {
+    const projectId = typeof req.query.projectId === "string" ? req.query.projectId : "";
+    const files = GODOT_MOBILE_PLUGIN_FILES(getServerUrl(req), projectId);
+    const script = files.find((f3) => f3.path.endsWith("zyven_sync.gd"))?.content ?? "";
+    res.setHeader("Content-Type", "text/plain; charset=utf-8");
+    res.send(script);
   });
   app.post("/api/projects/:id/godot/install-mobile-plugin", (req, res) => {
     const project = getProject(String(req.params.id));

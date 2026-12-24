@@ -213,12 +213,60 @@ function wireAssetIntoGame(
   return false;
 }
 
+export interface ChatAttachmentInput {
+  name: string;
+  path: string;
+  kind: string;
+  size?: number;
+  preview?: string;
+}
+
+function applyAiCodeBlocks(
+  projectId: string,
+  replyText: string,
+  changes: FileChangeBadge[]
+): number {
+  let written = 0;
+  // Matches: ```gdscript path:scripts/enemy.gd  OR  ```glsl file=shaders/water.gf
+  const regex = /```[a-zA-Z0-9_+#.-]*\s+(?:path|file)[:=]\s*([A-Za-z0-9_./-]+)\r?\n([\s\S]*?)```/g;
+  let m: RegExpExecArray | null;
+  while ((m = regex.exec(replyText)) !== null && written < 10) {
+    const relPath = m[1].replace(/^\/+/, '').replace(/\\/g, '/');
+    if (relPath.includes('..') || relPath.startsWith('.')) continue;
+    const code = m[2];
+    let existed = false;
+    try {
+      readWorkspaceFile(projectId, relPath);
+      existed = true;
+    } catch {
+      existed = false;
+    }
+    try {
+      writeWorkspaceFile(projectId, relPath, code, {
+        agentId: 'gameplay-engineer',
+        createCheckpoint: existed,
+        reason: 'Written directly by ZYVEN AI chat turn',
+      });
+      changes.push({
+        kind: existed ? 'modified' : 'added',
+        filePath: relPath,
+        detail: existed ? 'Updated directly by AI' : 'Created directly by AI',
+      });
+      written += 1;
+    } catch {
+      // Skip unsafe path
+    }
+  }
+  return written;
+}
+
 export async function runAutonomousChatTurn(input: {
   threadId?: string;
   projectId?: string | null;
   message: string;
   serverUrl: string;
   reasoningEffort?: ReasoningEffort;
+  attachments?: ChatAttachmentInput[];
   onProgress?: (ev: LiveProgressEvent) => void;
 }): Promise<{
   threadId: string;
@@ -234,6 +282,7 @@ export async function runAutonomousChatTurn(input: {
 
   const text = input.message.trim();
   const q = text.toLowerCase();
+  const attachments = input.attachments ?? [];
   let project: ProjectRecord | null = input.projectId ? getProject(input.projectId) : null;
   let createdProject = false;
   const ctxBefore = analyzeWorkspaceContext(project);
@@ -246,12 +295,25 @@ export async function runAutonomousChatTurn(input: {
     threadId: thread.id,
     role: 'user',
     content: text,
+    metadata: attachments.length ? { attachments } : undefined,
   });
 
   const steps: AgentStepTrace[] = [];
   const artifacts: ChatArtifactCard[] = [];
   const changes: FileChangeBadge[] = [];
   const liveLogs: string[] = [];
+
+  if (attachments.length > 0) {
+    emit('read', `Inspecting ${attachments.length} uploaded file(s)/asset(s)...`, attachments[0].path, 'Asset Inspector');
+    steps.push({
+      agentId: 'asset-manager',
+      agentName: 'Asset Inspector',
+      role: 'Uploads & ZIPs',
+      action: `Inspected ${attachments.length} file(s): ${attachments.slice(0, 5).map((a) => a.name).join(', ')}${attachments.length > 5 ? '...' : ''}`,
+      status: 'done',
+      artifactPath: attachments[0].path,
+    });
+  }
 
   const logAction = (phase: string, label: string, filePath?: string, agentName?: string) => {
     liveLogs.push(label);
@@ -620,8 +682,28 @@ export async function runAutonomousChatTurn(input: {
   if (apiKey && apiKey !== 'MY_GEMINI_API_KEY') {
     const started = Date.now();
     try {
-      const history = getChatMessages(thread.id).slice(-6);
-      const historyStr = history.map((m) => `${m.role === 'user' ? 'User' : 'ZYVEN'}: ${m.content.slice(0, 300)}`).join('\n');
+      // Rich 20-message memory window + real uploaded/workspace file inspection
+      const history = getChatMessages(thread.id).slice(-20);
+      const historyStr = history
+        .map((m) => `${m.role === 'user' ? 'User' : 'ZYVEN'}: ${m.content.slice(0, 900)}`)
+        .join('\n\n');
+
+      const inspectedSnippets: string[] = [];
+      for (const att of attachments.slice(0, 8)) {
+        if (att.preview) {
+          inspectedSnippets.push(`### Uploaded: ${att.path} (${att.kind})\n${att.preview.slice(0, 1200)}`);
+        } else if (project) {
+          try {
+            const rf = readWorkspaceFile(project.id, att.path);
+            inspectedSnippets.push(`### File: ${att.path}\n${rf.content.slice(0, 1200)}`);
+          } catch {
+            inspectedSnippets.push(`### Uploaded asset: ${att.path} (${att.kind}, ${att.size ?? 0} bytes)`);
+          }
+        }
+      }
+
+      const learnedCtx = recalled.map((r) => `- ${r.topic}: ${r.summary}`).join('\n');
+
       const ai = new GoogleGenAI({ apiKey, httpOptions: { headers: { 'User-Agent': 'aistudio-build' } } });
       const res = await ai.interactions.create({
         model: 'gemini-helium',
@@ -629,13 +711,43 @@ export async function runAutonomousChatTurn(input: {
         generation_config: {
           thinking_level: mapEffortToGeminiThinking(effort),
         },
-        system_instruction:
-          'You are ZYVEN, a calm, frontier-tier autonomous game-development studio director. Reason deeply, be honest and precise, cite exact files/assets/audit findings from the completed actions, and summarize concisely in 2-4 crisp sentences plus one sharp next step.',
-        input: `Effort: ${effort.toUpperCase()}\nWorkspace context: ${ctxBefore.summary}\nRecent conversation:\n${historyStr}\n\nCompleted real actions:\n${steps.map((s) => `- ${s.agentName}: ${s.action}`).join('\n')}\n\nAudit findings: ${auditFindings.length === 0 ? 'None' : auditFindings.map((f) => `[${f.severity}] ${f.filePath}: ${f.message}`).join(' | ')}\n\nProject: ${project?.name ?? 'none'}`,
+        system_instruction: [
+          'You are ZYVEN, a frontier-grade autonomous Godot 4.8 & game-development builder.',
+          'ACTION FIRST — never chitchat or give vague advice when the user asks you to build, inspect, fix, or create.',
+          'Whenever creating or editing real project code, output complete fenced code blocks with the target path on the fence header like:',
+          '```gdscript path:scripts/player.gd',
+          '...',
+          '```',
+          'Supported extensions: .gd, .tscn, .tres, .gf, .gdshader, .json, .html, .ts. ZYVEN automatically saves every path-tagged block straight into the project workspace!',
+          'Use clean Markdown headings, bullet points, and reference exact filenames, assets, and conversation history decisions.',
+        ].join('\n'),
+        input: [
+          `Effort: ${effort.toUpperCase()}`,
+          `Active Project: ${project ? `${project.name} (${project.engine} ${project.engineVersion})` : 'none'}`,
+          `Workspace Context: ${ctxBefore.summary}`,
+          learnedCtx ? `Learned Knowledge (.gf/rules):\n${learnedCtx}` : '',
+          inspectedSnippets.length ? `Uploaded / Inspected Files:\n${inspectedSnippets.join('\n\n')}` : '',
+          `Full Recent Conversation Memory (${history.length} msgs):\n${historyStr}`,
+          `Completed Automated Actions:\n${steps.map((s) => `- ${s.agentName}: ${s.action}`).join('\n') || '- none'}`,
+          `Audit Findings: ${auditFindings.length === 0 ? 'None' : auditFindings.map((f) => `[${f.severity}] ${f.filePath}: ${f.message}`).join(' | ')}`,
+          `Current User Request: ${text}`,
+        ].filter(Boolean).join('\n\n'),
       });
       if (res.output_text?.trim()) {
         replyText = res.output_text.trim();
         providerUsed = `gemini-helium (${effort})`;
+        if (project) {
+          const appliedCount = applyAiCodeBlocks(project.id, replyText, changes);
+          if (appliedCount > 0) {
+            steps.push({
+              agentId: 'gameplay-engineer',
+              agentName: 'AI Code Writer',
+              role: 'Direct File Write',
+              action: `Saved ${appliedCount} custom file(s) straight into "${project.name}".`,
+              status: 'done',
+            });
+          }
+        }
         recordProviderRequest({ providerId: 'gemini', model: 'gemini-helium', projectId: project?.id ?? null, status: 'ok', durationMs: Date.now() - started });
       }
     } catch (err) {
