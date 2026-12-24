@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 576" width="1024" height="576">
+  <defs>
+    <linearGradient id="sky" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#181010"/>
+      <stop offset="56%" stop-color="#3d1e1b"/>
+      <stop offset="100%" stop-color="#c2410c" stop-opacity="0.72"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#fef3c7" stop-opacity="0.95"/>
+      <stop offset="45%" stop-color="#c2410c" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#c2410c" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="mist" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#f59e0b" stop-opacity="0"/>
+      <stop offset="100%" stop-color="#181010" stop-opacity="0.88"/>
+    </linearGradient>
+  </defs>
+  <rect width="1024" height="576" fill="url(#sky)"/>
+  <circle cx="814" cy="243" r="1.7" fill="#fef3c7" opacity="0.72"/><circle cx="292" cy="213" r="2.2" fill="#fef3c7" opacity="0.40"/><circle cx="559" cy="90" r="1.9" fill="#fef3c7" opacity="0.39"/><circle cx="91" cy="53" r="2.9" fill="#fef3c7" opacity="0.43"/><circle cx="785" cy="227" r="1.0" fill="#fef3c7" opacity="0.58"/><circle cx="143" cy="86" r="1.6" fill="#fef3c7" opacity="0.24"/><circle cx="233" cy="220" r="1.8" fill="#fef3c7" opacity="0.25"/><circle cx="679" cy="140" r="1.2" fill="#fef3c7" opacity="0.43"/><circle cx="517" cy="270" r="2.5" fill="#fef3c7" opacity="0.77"/><circle cx="243" cy="25" r="1.2" fill="#fef3c7" opacity="0.24"/><circle cx="731" cy="265" r="1.8" fill="#fef3c7" opacity="0.57"/><circle cx="62" cy="211" r="2.4" fill="#fef3c7" opacity="0.68"/><circle cx="830" cy="27" r="2.4" fill="#fef3c7" opacity="0.65"/><circle cx="798" cy="117" r="1.6" fill="#fef3c7" opacity="0.44"/><circle cx="462" cy="193" r="1.2" fill="#fef3c7" opacity="0.28"/><circle cx="906" cy="72" r="2.1" fill="#fef3c7" opacity="0.74"/><circle cx="426" cy="148" r="1.6" fill="#fef3c7" opacity="0.33"/><circle cx="678" cy="49" r="2.7" fill="#fef3c7" opacity="0.36"/><circle cx="612" cy="183" r="2.0" fill="#fef3c7" opacity="0.66"/><circle cx="733" cy="141" r="2.4" fill="#fef3c7" opacity="0.25"/><circle cx="560" cy="154" r="1.8" fill="#fef3c7" opacity="0.58"/><circle cx="42" cy="21" r="1.9" fill="#fef3c7" opacity="0.23"/><circle cx="600" cy="156" r="0.9" fill="#fef3c7" opacity="0.61"/><circle cx="690" cy="147" r="2.2" fill="#fef3c7" opacity="0.79"/><circle cx="495" cy="180" r="1.4" fill="#fef3c7" opacity="0.71"/><circle cx="914" cy="7" r="2.3" fill="#fef3c7" opacity="0.85"/><circle cx="703" cy="136" r="1.5" fill="#fef3c7" opacity="0.48"/><circle cx="1007" cy="52" r="2.6" fill="#fef3c7" opacity="0.56"/><circle cx="128" cy="232" r="1.7" fill="#fef3c7" opacity="0.44"/><circle cx="589" cy="116" r="2.5" fill="#fef3c7" opacity="0.84"/><circle cx="582" cy="63" r="2.6" fill="#fef3c7" opacity="0.63"/><circle cx="544" cy="135" r="1.9" fill="#fef3c7" opacity="0.72"/><circle cx="565" cy="274" r="1.1" fill="#fef3c7" opacity="0.40"/><circle cx="408" cy="126" r="1.2" fill="#fef3c7" opacity="0.48"/><circle cx="882" cy="157" r="1.6" fill="#fef3c7" opacity="0.65"/><circle cx="443" cy="247" r="1.1" fill="#fef3c7" opacity="0.75"/><circle cx="600" cy="40" r="1.4" fill="#fef3c7" opacity="0.74"/><circle cx="179" cy="122" r="0.9" fill="#fef3c7" opacity="0.21"/><circle cx="739" cy="169" r="1.9" fill="#fef3c7" opacity="0.54"/><circle cx="609" cy="177" r="2.4" fill="#fef3c7" opacity="0.28"/><circle cx="364" cy="223" r="1.2" fill="#fef3c7" opacity="0.32"/><circle cx="812" cy="32" r="2.3" fill="#fef3c7" opacity="0.59"/>
+  <circle cx="463" cy="147" r="184.79999999999998" fill="url(#glow)"/>
+  <circle cx="463" cy="147" r="77" fill="#fef3c7" fill-opacity="0.92"/>
+  <polygon points="0,576 0,292 73,297 146,306 219,319 293,340 366,287 439,376 512,388 585,332 658,265 731,216 805,237 878,222 951,273 1024,313 1024,576" fill="#3d1e1b" fill-opacity="0.78"/>
+  <polygon points="0,576 0,356 64,345 128,336 192,327 256,410 320,364 384,421 448,387 512,440 576,379 640,328 704,350 768,362 832,381 896,373 960,436 1024,393 1024,576" fill="#181010" fill-opacity="0.86"/>
+  <polygon points="0,576 0,464 57,457 114,447 171,469 228,443 284,462 341,486 398,471 455,478 512,464 569,439 626,412 683,448 740,447 796,477 853,473 910,468 967,497 1024,474 1024,576" fill="#0d0c0b" fill-opacity="0.95"/>
+  <rect y="360" width="1024" height="216" fill="url(#mist)"/>
+  
+  <text x="48" y="530" font-family="Georgia, serif" font-size="28" fill="#fef3c7" fill-opacity="0.92">hello test</text>
+  <text x="48" y="554" font-family="sans-serif" font-size="13" letter-spacing="2" fill="#f59e0b" fill-opacity="0.85">CONCEPT BANNER</text>
+</svg>

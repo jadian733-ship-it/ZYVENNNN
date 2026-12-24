@@ -1,0 +1,20 @@
+{
+  "name": "Hello Test",
+  "engine": "godot4",
+  "templateId": "top-down-adventure",
+  "genre": "adventure",
+  "cameraStyle": "top-down-follow",
+  "performanceProfile": "balanced",
+  "budgets": {
+    "maxParticles": 180,
+    "targetFps": 60
+  },
+  "palette": {
+    "bg": "#0f172a",
+    "primary": "#34d399",
+    "accent": "#fbbf24",
+    "ink": "#f1f5f9"
+  },
+  "headlessGenerated": true,
+  "godotRequiredToGenerate": false
+}

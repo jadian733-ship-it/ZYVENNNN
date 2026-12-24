@@ -414,50 +414,75 @@ export function ChatHomeView({ threadId, messages, activeProject, onThreadUpdate
     if (threadId) onThreadUpdated(threadId, activeProject?.id ?? null, baseMessages);
 
     try {
-      const resp = await fetch('/api/chat/stream', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          threadId: threadId ?? undefined,
-          projectId: activeProject?.id ?? null,
-          message: content,
-          reasoningEffort: effort,
-        }),
+      let receivedDone = false;
+      const payload = JSON.stringify({
+        threadId: threadId ?? undefined,
+        projectId: activeProject?.id ?? null,
+        message: content,
+        reasoningEffort: effort,
       });
-      if (!resp.ok || !resp.body) {
-        throw new Error(`Server returned HTTP ${resp.status}`);
-      }
 
-      const reader = resp.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = '';
+      try {
+        const resp = await fetch('/api/chat/stream', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: payload,
+        });
+        if (resp.ok && resp.body) {
+          const reader = resp.body.getReader();
+          const decoder = new TextDecoder();
+          let buffer = '';
 
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const blocks = buffer.split('\n\n');
-        buffer = blocks.pop() ?? '';
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            const blocks = buffer.split('\n\n');
+            buffer = blocks.pop() ?? '';
 
-        for (const block of blocks) {
-          const eventMatch = block.match(/^event:\s*(.+)$/m);
-          const dataMatch = block.match(/^data:\s*(.+)$/m);
-          if (!eventMatch || !dataMatch) continue;
-          const evType = eventMatch[1].trim();
-          const data = JSON.parse(dataMatch[1]);
+            for (const block of blocks) {
+              const eventMatch = block.match(/^event:\s*(.+)$/m);
+              const dataMatch = block.match(/^data:\s*(.+)$/m);
+              if (!eventMatch || !dataMatch) continue;
+              const evType = eventMatch[1].trim();
+              const data = JSON.parse(dataMatch[1]);
 
-          if (evType === 'progress') {
-            setLiveFeed((prev) => [...prev, { phase: data.phase, label: data.label, agentName: data.agentName }]);
-          } else if (evType === 'done') {
-            onThreadUpdated(
-              data.threadId,
-              data.project?.id ?? activeProject?.id ?? null,
-              [...messages, data.userMessage, data.assistantMessage]
-            );
-          } else if (evType === 'error') {
-            throw new Error(data.message || 'Chat orchestration failed.');
+              if (evType === 'progress') {
+                setLiveFeed((prev) => [...prev, { phase: data.phase, label: data.label, agentName: data.agentName }]);
+              } else if (evType === 'done') {
+                receivedDone = true;
+                onThreadUpdated(
+                  data.threadId,
+                  data.project?.id ?? activeProject?.id ?? null,
+                  [...messages, data.userMessage, data.assistantMessage]
+                );
+              } else if (evType === 'error') {
+                throw new Error(data.message || 'Chat orchestration failed.');
+              }
+            }
           }
         }
+      } catch (streamErr) {
+        if (receivedDone) throw streamErr;
+        // Fall through to non-streaming /api/chat/send below
+      }
+
+      if (!receivedDone) {
+        setLiveFeed((prev) => [...prev, { phase: 'fallback', label: 'Finishing reply...', agentName: 'ZYVEN' }]);
+        const fallbackResp = await fetch('/api/chat/send', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: payload,
+        });
+        if (!fallbackResp.ok) {
+          throw new Error(`Chat server returned HTTP ${fallbackResp.status}`);
+        }
+        const data = await fallbackResp.json();
+        onThreadUpdated(
+          data.threadId,
+          data.project?.id ?? activeProject?.id ?? null,
+          [...messages, data.userMessage, data.assistantMessage]
+        );
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to send message.');

@@ -9,6 +9,8 @@
  * screen ever crashes or shows a blank grey screen.
  */
 
+import { getPuterState, puterChat } from './puter.ts';
+
 type JsonObj = Record<string, unknown>;
 
 interface LocalProject extends JsonObj {
@@ -507,7 +509,7 @@ function jsonRes(body: unknown, status = 200): Response {
   });
 }
 
-function runLocalChatTurn(body: JsonObj) {
+async function runLocalChatTurn(body: JsonObj) {
   const store = loadStore();
   const messageText = String(body.message ?? '').trim();
   const effort = (body.reasoningEffort as string) || 'deep';
@@ -654,6 +656,36 @@ function runLocalChatTurn(body: JsonObj) {
     });
   }
 
+  // Call REAL online Puter AI when the user is signed in (popup or backup Auth Token!)
+  let aiReplyText: string | null = null;
+  let aiProviderLabel = 'On-Device Local';
+  try {
+    const puterState = await getPuterState();
+    if (puterState.signedIn && puterState.sdkLoaded) {
+      const systemCtx = [
+        `You are ZYVEN AI Studio, an expert Godot 4.8 mobile game-development studio.`,
+        `Active project: "${project.name}" (Godot 4.8 Mobile).`,
+        `Workspace files: ${Object.keys(projFiles).join(', ') || 'none'}.`,
+        `Reasoning effort: ${effort.toUpperCase()}.`,
+        `Give a concise, genuinely helpful, production-grade answer (include GDScript / .gf shader / architecture details when relevant).`,
+        '',
+        `User request: ${messageText}`,
+      ].join('\n');
+      aiReplyText = await puterChat(systemCtx);
+      aiProviderLabel = `Puter Cloud AI (${puterState.username || 'connected'})`;
+    }
+  } catch (err) {
+    aiReplyText =
+      `I hit an error contacting Puter Cloud AI: **${err instanceof Error ? err.message : 'network error'}**.\n\n` +
+      `Your local project **${project.name}** is still saved safely with ${changes.length} file change(s). ` +
+      `Check **Godot 4.8 & Termux → Puter.js Cloud AI** (or paste a fresh backup Auth Token).`;
+  }
+
+  const fallbackText =
+    `Built **locally on your Android device** — updated **${project.name}** with ${changes.length} file change(s) ready for Godot 4.8 Mobile.` +
+    (auditFindings.length ? `\n\nAudit flagged **${auditFindings.length}** note(s) below.` : `\n\nAll scene & script checks passed cleanly.`) +
+    `\n\nFor **live online AI replies** inside the app, open **Godot 4.8 & Termux** and either sign into **Puter** (popup or backup Auth Token) or paste your **Termux / PC ZYVEN URL**.`;
+
   const userMessage: LocalMessage = {
     id: makeId('msg'),
     threadId,
@@ -667,10 +699,7 @@ function runLocalChatTurn(body: JsonObj) {
     id: makeId('msg'),
     threadId,
     role: 'assistant',
-    content:
-      `Done **locally on your Android device** (no website hosting needed).\n\n` +
-      `I updated **${project.name}** with ${changes.length} file change(s) ready for Godot 4.8 Mobile.` +
-      (auditFindings.length ? `\n\nAudit flagged **${auditFindings.length}** note(s) below.` : `\n\nAll scene & script checks passed cleanly.`),
+    content: aiReplyText ? aiReplyText : fallbackText,
     metadata: {
       reasoningEffort: effort,
       thinkingTrace,
@@ -679,7 +708,7 @@ function runLocalChatTurn(body: JsonObj) {
       artifacts,
       steps: [
         { agentName: 'Lead Architect', action: `Planned with ${effort.toUpperCase()} effort`, status: 'done' },
-        { agentName: 'Godot Mobile Builder', action: `Saved ${changes.length} local workspace file(s)`, status: 'done' },
+        { agentName: aiProviderLabel, action: aiReplyText ? 'Generated live online AI response' : `Updated ${changes.length} local file(s)`, status: 'done' },
       ],
     },
     createdAt: nowIso(),
@@ -709,16 +738,53 @@ export function installAndroidLocalEngineIfNeeded(): void {
 
   window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-    const urlObj = new URL(rawUrl, window.location.origin);
-    const pathname = urlObj.pathname;
 
+    // Never intercept non-http or cross-origin external URLs (Puter, GitHub, CDNs, data:, blob:)
+    let urlObj: URL;
+    try {
+      const base =
+        window.location.origin && window.location.origin !== 'null'
+          ? window.location.origin
+          : 'http://localhost';
+      urlObj = new URL(rawUrl, base);
+    } catch {
+      return nativeFetch(input, init);
+    }
+
+    const pathname = urlObj.pathname;
     if (!pathname.startsWith('/api/')) {
       return nativeFetch(input, init);
     }
 
+    // If the caller explicitly targeted an external origin (e.g. Test & Connect to a remote server), pass straight through
+    const isExplicitExternal =
+      /^https?:\/\//i.test(rawUrl) &&
+      window.location.origin !== 'null' &&
+      urlObj.origin !== window.location.origin;
+    if (isExplicitExternal) {
+      return nativeFetch(input, init);
+    }
+
+    // Optional remote Termux / PC / hosted server proxy with timeout + safe fallback
     const remoteBase = getRemoteServerUrl();
     if (remoteBase) {
-      return nativeFetch(`${remoteBase}${pathname}${urlObj.search}`, init);
+      const ctrl = new AbortController();
+      const timeoutMs = pathname.includes('/chat/') ? 30000 : 6000;
+      const timer = window.setTimeout(() => ctrl.abort(), timeoutMs);
+      try {
+        const res = await nativeFetch(`${remoteBase}${pathname}${urlObj.search}`, {
+          ...init,
+          signal: init?.signal ?? ctrl.signal,
+        });
+        window.clearTimeout(timer);
+        if (res.ok || pathname === '/api/health') return res;
+      } catch {
+        window.clearTimeout(timer);
+        if (pathname === '/api/health') {
+          return jsonRes({ error: { message: `Unable to reach ${remoteBase}` } }, 503);
+        }
+        // Remote server is down/unreachable — fall back cleanly to on-device engine so the app NEVER bricks!
+      }
     }
 
     const method = (init?.method || 'GET').toUpperCase();
@@ -797,18 +863,18 @@ export function installAndroidLocalEngineIfNeeded(): void {
       }
     }
     if (pathname === '/api/chat/send' && method === 'POST') {
-      return jsonRes(runLocalChatTurn(parseBody()));
+      return jsonRes(await runLocalChatTurn(parseBody()));
     }
     if (pathname === '/api/chat/stream' && method === 'POST') {
-      const result = runLocalChatTurn(parseBody());
+      const result = await runLocalChatTurn(parseBody());
       const enc = new TextEncoder();
       const stream = new ReadableStream({
         start(controller) {
           const emit = (ev: string, data: unknown) => {
             controller.enqueue(enc.encode(`event: ${ev}\ndata: ${JSON.stringify(data)}\n\n`));
           };
-          emit('progress', { phase: 'context', label: 'Reading local Android workspace...', agentName: 'ZYVEN' });
-          emit('progress', { phase: 'execute', label: `Building ${result.project.name} (offline)...`, agentName: 'Godot Mobile Builder' });
+          emit('progress', { phase: 'context', label: 'Reading Android workspace...', agentName: 'ZYVEN' });
+          emit('progress', { phase: 'execute', label: `Building ${result.project.name}...`, agentName: 'Godot Mobile Builder' });
           emit('done', result);
           controller.close();
         },

@@ -1,0 +1,17 @@
+{
+  "project": "Hello Test",
+  "assets": [
+    {
+      "kind": "model3d",
+      "path": "assets/models/hello_test.glb",
+      "name": "hello test",
+      "addedAt": "2026-12-24T13:23:04.123Z"
+    },
+    {
+      "kind": "image",
+      "path": "assets/images/concept-banner_hello_test.svg",
+      "name": "hello test",
+      "addedAt": "2026-12-24T13:23:04.128Z"
+    }
+  ]
+}

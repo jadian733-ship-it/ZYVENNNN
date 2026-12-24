@@ -120951,6 +120951,26 @@ async function createApp() {
   getDb();
   ensureInitialSeed();
   const app = (0, import_express.default)();
+  app.use((req, res, next) => {
+    if (!req.path.startsWith("/api/")) {
+      next();
+      return;
+    }
+    const origin = req.headers.origin;
+    if (origin) {
+      res.setHeader("Access-Control-Allow-Origin", origin);
+      res.setHeader("Vary", "Origin");
+    } else {
+      res.setHeader("Access-Control-Allow-Origin", "*");
+    }
+    res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With");
+    if (req.method === "OPTIONS") {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
   app.use(import_express.default.json({ limit: "2mb" }));
   app.get("/api/health", (_req, res) => {
     res.json({ ok: true, service: "zyven-ai-studio", dbPath: DB_PATH, migrations: getSchemaMigrations() });

@@ -70,11 +70,25 @@ jobs:
 
       - name: Configure Android icon, dark theme, and local Termux HTTP support
         run: |
-          # Allow optional local http://127.0.0.1:3000 (Termux) connection inside the APK
-          MANIFEST="android/app/src/main/AndroidManifest.xml"
-          if ! grep -q "usesCleartextTraffic" "$MANIFEST"; then
-            sed -i 's/<application/<application android:usesCleartextTraffic="true"/' "$MANIFEST"
-          fi
+          # Ensure INTERNET permission, ACCESS_NETWORK_STATE, and optional local Termux HTTP support
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          manifest_path = "android/app/src/main/AndroidManifest.xml"
+          ANDROID = "http://schemas.android.com/apk/res/android"
+          ET.register_namespace("android", ANDROID)
+          tree = ET.parse(manifest_path)
+          root = tree.getroot()
+          existing = {el.get(f"{{{ANDROID}}}name") for el in root.findall("uses-permission")}
+          for perm in ("android.permission.INTERNET", "android.permission.ACCESS_NETWORK_STATE"):
+              if perm not in existing:
+                  el = ET.Element("uses-permission")
+                  el.set(f"{{{ANDROID}}}name", perm)
+                  root.insert(0, el)
+          app = root.find("application")
+          if app is not None:
+              app.set(f"{{{ANDROID}}}usesCleartextTraffic", "true")
+          tree.write(manifest_path, encoding="utf-8", xml_declaration=True)
+          PY
 
           # Copy ZYVEN icon to Android launcher mipmaps
           for d in mipmap-mdpi mipmap-hdpi mipmap-xhdpi mipmap-xxhdpi mipmap-xxxhdpi; do
